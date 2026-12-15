@@ -1,0 +1,43 @@
+name: VBA-M 2.2.3 GS PreDAC Capture x64
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [gs-predac-v223]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Configure VBA-M
+        shell: pwsh
+        run: |
+          cmake -S . -B build-predac -G Ninja -DCMAKE_BUILD_TYPE=Release -DVCPKG_TARGET_TRIPLET=x64-windows-static -DENABLE_WX=ON -DENABLE_XAUDIO2=ON -DBUILD_TESTING=OFF -DENABLE_LIBRETRO=OFF -DENABLE_LTO=OFF -DUPSTREAM_RELEASE=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compile
+        run: cmake --build build-predac --parallel 4
+      - name: Collect executable and runtime files
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem build-predac -Recurse -File -Filter 'visualboyadvance-m.exe' | Select-Object -First 1
+          if (-not $exe) { throw 'VBA-M executable not found' }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item $exe.FullName dist/
+          Get-ChildItem $exe.DirectoryName -File -Filter '*.dll' | Copy-Item -Destination dist/
+          Get-ChildItem $exe.DirectoryName -File -Filter '*.zip' | Copy-Item -Destination dist/
+          Copy-Item decode_gs_predac.py, Run-GS-PreDAC.cmd -Destination dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VBA-M-2.2.3-GS-PreDAC-Windows-x64
+          path: dist/
+          if-no-files-found: error

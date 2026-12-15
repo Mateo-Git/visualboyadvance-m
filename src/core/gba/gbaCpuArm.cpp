@@ -1,3 +1,4 @@
+#include "gs_predac_capture.h"
 #include "core/gba/gba.h"
 
 #include "core/gba/gbaCpu.h"
@@ -2841,6 +2842,10 @@ int armExecute()
             busPrefetchCount = 0x100;
 
         uint32_t opcode = cpuPrefetch[0];
+        // Golden Sun TLA: capture the original packed stereo mix before rounding.
+        if (opcode == 0xe08224aeu)
+            gs_predac::pair(reg[0].I, reg[5].I, reg[9].I, reg[2].I, reg[4].I,
+                           reg[3].I, reg[8].I, reg[14].I);
         cpuPrefetch[0] = cpuPrefetch[1];
 
         busPrefetch = false;
