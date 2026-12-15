@@ -11,7 +11,9 @@ permissions:
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 180
+    timeout-minutes: 300
+    env:
+      VCPKG_BINARY_SOURCES: clear
     steps:
       - uses: actions/checkout@v4
         with:
@@ -19,17 +21,23 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+      - name: Report MSVC toolchain
+        shell: pwsh
+        run: |
+          Write-Host "VCToolsVersion=$env:VCToolsVersion"
+          where.exe cl.exe
+          where.exe link.exe
       - name: Configure VBA-M
         shell: pwsh
         run: |
-          cmake -S . -B build-predac -G Ninja -DCMAKE_BUILD_TYPE=Release -DVCPKG_TARGET_TRIPLET=x64-windows-static -DENABLE_WX=ON -DENABLE_XAUDIO2=ON -DBUILD_TESTING=OFF -DENABLE_LIBRETRO=OFF -DENABLE_LTO=OFF -DUPSTREAM_RELEASE=OFF
+          cmake -S . -B build-predac-source -G Ninja -DCMAKE_BUILD_TYPE=Release -DVCPKG_TARGET_TRIPLET=x64-windows-static -DVCPKG_BINARY_PACKAGES=OFF -DENABLE_WX=ON -DENABLE_XAUDIO2=ON -DBUILD_TESTING=OFF -DENABLE_LIBRETRO=OFF -DENABLE_LTO=OFF -DUPSTREAM_RELEASE=OFF
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Compile
-        run: cmake --build build-predac --parallel 4
+        run: cmake --build build-predac-source --parallel 4
       - name: Collect executable and runtime files
         shell: pwsh
         run: |
-          $exe = Get-ChildItem build-predac -Recurse -File -Filter 'visualboyadvance-m.exe' | Select-Object -First 1
+          $exe = Get-ChildItem build-predac-source -Recurse -File -Filter 'visualboyadvance-m.exe' | Select-Object -First 1
           if (-not $exe) { throw 'VBA-M executable not found' }
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item $exe.FullName dist/
