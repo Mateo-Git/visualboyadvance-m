@@ -144,9 +144,9 @@ jobs:
           Copy-Item $exe.FullName dist/
           Get-ChildItem $exe.DirectoryName -File -Filter '*.dll' | Copy-Item -Destination dist/
           Get-ChildItem $exe.DirectoryName -File -Filter '*.zip' | Copy-Item -Destination dist/
-          Copy-Item decode_gs_predac.py, Run-GS-PreDAC.cmd, Run-GS-Boundary.cmd, Run-GS-Boundary-V3.cmd, Run-GS-Boundary-V4.cmd, Run-GS-Original.cmd -Destination dist/
+          Copy-Item decode_gs_predac.py, Run-GS-PreDAC.cmd, Run-GS-Boundary.cmd, Run-GS-Boundary-V3.cmd, Run-GS-Boundary-V4.cmd, Run-GS-Boundary-V5.cmd, Run-GS-Original.cmd -Destination dist/
       - uses: actions/upload-artifact@v4
         with:
-          name: VBA-M-2.2.3-GS-Boundary-V5-Windows-x64
+          name: VBA-M-2.2.3-GS-Boundary-V6-Windows-x64
           path: dist/
           if-no-files-found: error

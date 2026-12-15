@@ -2870,7 +2870,7 @@ int armExecute()
             gs_predac::snapshot(reg[0].I, reg[5].I, reg[9].I, reg[2].I, reg[4].I,
                            reg[3].I, reg[8].I, reg[14].I, reinterpret_cast<const unsigned char*>(g_internalRAM));
             gs_boundary_live::capture(reg[0].I, reg[5].I, reg[9].I, reg[2].I, reg[4].I,
-                           reg[3].I, reg[8].I, reg[14].I, reinterpret_cast<const unsigned char*>(g_internalRAM), reinterpret_cast<const unsigned char*>(g_rom));
+                           reg[3].I, reg[8].I, reg[14].I, reinterpret_cast<const unsigned char*>(g_internalRAM), reinterpret_cast<const unsigned char*>(g_rom), reinterpret_cast<const unsigned char*>(g_workRAM));
         }
 #endif
         cpuPrefetch[0] = cpuPrefetch[1];

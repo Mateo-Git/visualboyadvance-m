@@ -29,7 +29,11 @@ struct DmaWord {
 };
 inline U32 source(unsigned reg){const auto d=dma();return d.source&&reg>= (d.dest&0xffu)&&reg< (d.dest&0xffu)+4 ? d.source+reg-(d.dest&0xffu):0;}
 
-struct Captured {Block raw{},fixed{};std::int64_t id=0;unsigned slot=0,segment=0;bool ready=false;};
+struct Captured {Block raw{},fixed{};std::int64_t id=0;unsigned slot=0,segment=0;bool ready=false;
+    // Exact converter output, copied after the previous mixer call has finished.
+    std::array<std::array<unsigned char,slot_bytes>,2> converted{};
+    bool snapshot=false;
+};
 struct Event {
     double time=0, period=0, gain=0; U32 addr=0; int dac=0,route=0,shift=0;
     bool mapped=false; unsigned lane=0,segment=0,mult=1,phase=0;
@@ -55,29 +59,36 @@ struct Engine {
     std::uint64_t captures=0,boundaries=0,jumps=0,calls=0,priming=0,tagged[2]{},untagged[2]{},mapped[2]{},rejected[2]{},one_x[2]{},two_x[2]{},replaced[2]{},full[2]{},limited=0,resets=0;
     U32 first_addr[2]{},last_addr[2]{};double last_period[2]{};int last_lane[2]{-1,-1},last_model[2]{},last_phase[2]{-1,-1};
     std::FILE* log=nullptr;
-    explicit Engine(bool logging=false){if(logging){
+    bool whole=false;
+    std::uint64_t snapshots=0,snapshot_matches[2]{},snapshot_misses[2]{},phase_breaks[2]{};
+    explicit Engine(bool logging=false,bool whole_blocks=false):whole(whole_blocks){if(logging){
 #ifdef _MSC_VER
         char* p=nullptr;std::size_t n=0;_dupenv_s(&p,&n,"VBAM_GS_BOUNDARY_LOG");if(p&&*p)fopen_s(&log,p,"wb");std::free(p);
 #else
         const char* p=std::getenv("VBAM_GS_BOUNDARY_LOG");if(p&&*p)log=std::fopen(p,"wb");
 #endif
-        if(log)std::fputs("captures,boundaries,jumps,calls,priming,tagged_a,tagged_b,untagged_a,untagged_b,mapped_a,mapped_b,rejected_a,rejected_b,one_x_a,one_x_b,two_x_a,two_x_b,replaced_a,replaced_b,limited,resets,first_addr_a,first_addr_b,last_addr_a,last_addr_b,period_a,period_b,full_a,full_b,last_lane_a,last_lane_b,last_model_a,last_model_b,last_phase_a,last_phase_b\n",log);
+        if(log)std::fputs("captures,boundaries,jumps,calls,priming,tagged_a,tagged_b,untagged_a,untagged_b,mapped_a,mapped_b,rejected_a,rejected_b,one_x_a,one_x_b,two_x_a,two_x_b,replaced_a,replaced_b,limited,resets,first_addr_a,first_addr_b,last_addr_a,last_addr_b,period_a,period_b,full_a,full_b,last_lane_a,last_lane_b,last_model_a,last_model_b,last_phase_a,last_phase_b,snapshots,snapshot_matches_a,snapshot_matches_b,snapshot_misses_a,snapshot_misses_b,phase_breaks_a,phase_breaks_b\n",log);
     }}
     ~Engine(){report();if(log)std::fclose(log);}
-    void report(){if(log){std::fprintf(log,"%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%08x,%08x,%08x,%08x,%.8f,%.8f,%llu,%llu,%d,%d,%d,%d,%d,%d\n",
+    void report(){if(log){std::fprintf(log,"%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%08x,%08x,%08x,%08x,%.8f,%.8f,%llu,%llu,%d,%d,%d,%d,%d,%d,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
         (unsigned long long)captures,(unsigned long long)boundaries,(unsigned long long)jumps,(unsigned long long)calls,(unsigned long long)priming,
         (unsigned long long)tagged[0],(unsigned long long)tagged[1],(unsigned long long)untagged[0],(unsigned long long)untagged[1],
         (unsigned long long)mapped[0],(unsigned long long)mapped[1],(unsigned long long)rejected[0],(unsigned long long)rejected[1],
         (unsigned long long)one_x[0],(unsigned long long)one_x[1],(unsigned long long)two_x[0],(unsigned long long)two_x[1],
         (unsigned long long)replaced[0],(unsigned long long)replaced[1],(unsigned long long)limited,(unsigned long long)resets,
-        unsigned(first_addr[0]),unsigned(first_addr[1]),unsigned(last_addr[0]),unsigned(last_addr[1]),last_period[0],last_period[1],(unsigned long long)full[0],(unsigned long long)full[1],last_lane[0],last_lane[1],last_model[0],last_model[1],last_phase[0],last_phase[1]);std::fflush(log);}}
+        unsigned(first_addr[0]),unsigned(first_addr[1]),unsigned(last_addr[0]),unsigned(last_addr[1]),last_period[0],last_period[1],(unsigned long long)full[0],(unsigned long long)full[1],last_lane[0],last_lane[1],last_model[0],last_model[1],last_phase[0],last_phase[1],(unsigned long long)snapshots,(unsigned long long)snapshot_matches[0],(unsigned long long)snapshot_matches[1],(unsigned long long)snapshot_misses[0],(unsigned long long)snapshot_misses[1],(unsigned long long)phase_breaks[0],(unsigned long long)phase_breaks[1]);std::fflush(log);}}
     void reset(bool clock=false){blocks.clear();native.clear();for(auto& c:ch)c=Channel{};++epoch;++segment;++resets;if(clock)cursor=0;}
-    void push(Block b,int dst){
+    void push(Block b,int dst,const unsigned char* ew=nullptr){
         if(dst<0)return;
         Captured next;next.raw=b;next.fixed=b;next.id=next_id++;next.slot=unsigned(dst);next.segment=segment;
         if(!blocks.empty()){
             auto& prev=blocks.back();
-            if(unsigned(dst)==(prev.slot+1)%3){correct(prev.fixed,next.fixed);prev.ready=true;++boundaries;}
+            if(unsigned(dst)==(prev.slot+1)%3){
+                // At the next converter entry the prior slot has been fully
+                // written, and the three-slot rotation has not overwritten it.
+                if(whole&&ew){for(unsigned k=0;k<2;++k)std::memcpy(prev.converted[k].data(),ew+(base_addr-0x02000000u)+k*bank_bytes+prev.slot*slot_bytes,slot_bytes);prev.snapshot=true;++snapshots;}
+                correct(prev.fixed,next.fixed);prev.ready=true;++boundaries;
+            }
             else {++jumps;next.segment=++segment;}
         }
         blocks.push_back(std::move(next));++captures;
@@ -155,15 +166,64 @@ struct Engine {
         }
         return ambiguous?Model{}:best;
     }
+    // V6: exact converted DMA bytes, not guessed q8/interpolation rules.
+    // The real V5 diagnostic identifies bank 0 as decoded lane 1 and bank 1
+    // as lane 0, each consuming 1056 bytes per 528-frame mixer block.
+    bool verify_converted(const Channel& c,std::size_t a,std::size_t b,const Captured& p)const{
+        if(!p.snapshot||!p.ready||a>=b)return false;
+        const auto& first=c.events[a];
+        if(!mixer_address(first.addr)||p.slot!=slot(first.addr))return false;
+        const auto k=bank(first.addr);
+        for(std::size_t i=a;i<b;++i){const auto& e=c.events[i];
+            if(!same_region(first.addr,e.addr)||p.id>e.capture_limit||
+               byte_signed(p.converted[k][offset(e.addr)])!=e.dac)return false;
+        }
+        return true;
+    }
+    Model find_converted(const Channel& c,std::size_t a,std::size_t b)const{
+        if(a>=b||!mixer_address(c.events[a].addr))return {};
+        const auto& f=c.events[a];const unsigned l=1-bank(f.addr);
+        // A continuous sequence is the strongest generation identifier. Never
+        // reselect the half-sample phase based on the current music waveform.
+        if(a&&c.events[a-1].mapped){const auto& prev=c.events[a-1];
+            for(auto id:{prev.id,prev.id+1}){const auto* p=get(id);if(!p||p->segment!=prev.segment)continue;
+                Model m{id,l,2,0};if(prev.lane==l&&std::abs(coordinate(f,m)-prev.coord-.5)<1e-7&&verify_converted(c,a,b,*p))return m;
+            }
+        }
+        // The newest completed, exact byte-matching slot that existed when
+        // DMA fetched the data is the producer. Older slots may still be in
+        // the FIFO during conversion; the exact byte check protects that case.
+        for(auto it=blocks.rbegin();it!=blocks.rend();++it){
+            if(verify_converted(c,a,b,*it))return Model{it->id,l,2,0};
+        }
+        return {};
+    }
+    void map_pending(unsigned k,double until){
+        auto& c=ch[k];
+        while(c.pending<c.events.size()&&c.events[c.pending].time<=until){
+            const auto a=c.pending;std::size_t b=a+1;
+            // Keep a complete contiguous DMA slot together, including both
+            // byte phases. Do not split on 128-byte boundaries or the midpoint.
+            while(b<c.events.size()&&b-a<slot_bytes){const auto& p=c.events[b-1];const auto& q=c.events[b];
+                if(!p.addr||!q.addr||!same_region(p.addr,q.addr)||q.addr!=p.addr+1||std::abs(q.time-p.time-p.period*.5)>1.0)break;
+                ++b;
+            }
+            // Four-packet lookahead normally means the complete slot is here.
+            // An incomplete last slot may be handled once more events arrive.
+            if(b==c.events.size()&&b-a<slot_bytes&&c.events[b-1].addr&&offset(c.events[b-1].addr)!=slot_bytes-1)break;
+            finish(k,b);
+        }
+    }
     void finish(unsigned k,std::size_t b){auto& c=ch[k];const std::size_t a=c.pending;if(b<=a)return;
-        const Model m=find(c,a,b);const auto* p=get(m.id);
+        const Model m=whole?find_converted(c,a,b):find(c,a,b);const auto* p=get(m.id);
+        if(whole&&c.events[a].addr){if(p)snapshot_matches[k]+=b-a;else snapshot_misses[k]+=b-a;}
         for(std::size_t i=a;i<b;++i){auto& e=c.events[i];
             if(!p){if(e.addr)++rejected[k];continue;}
             e.mapped=true;e.id=m.id;e.segment=p->segment;e.lane=m.lane;e.mult=m.mult;e.phase=m.phase;e.coord=coordinate(e,m);
             // Anchor the sinc reconstruction to actual FIFO playback time;
             // use one continuous source clock across matched chunks/blocks.
             e.anchor_t=e.time;e.anchor_x=e.coord;
-            if(i){const auto& q=c.events[i-1];if(q.mapped&&q.segment==e.segment&&q.lane==e.lane&&q.mult==e.mult&&q.phase==e.phase&&std::abs(e.coord-q.coord-1.0/e.mult)<1e-7&&std::abs(e.period-q.period)<1e-7&&std::abs(e.time-(q.anchor_t+(e.coord-q.anchor_x)*e.period))<1.0){e.anchor_t=q.anchor_t;e.anchor_x=q.anchor_x;}}
+            if(i){const auto& q=c.events[i-1];if(q.mapped&&q.segment==e.segment&&q.lane==e.lane&&q.mult==e.mult&&q.phase==e.phase&&std::abs(e.coord-q.coord-1.0/e.mult)<1e-7&&std::abs(e.period-q.period)<1e-7&&std::abs(e.time-(q.anchor_t+(e.coord-q.anchor_x)*e.period))<1.0){e.anchor_t=q.anchor_t;e.anchor_x=q.anchor_x;}else if(whole&&q.mapped)++phase_breaks[k];}
             ++mapped[k];if(m.mult==1)++one_x[k];else ++two_x[k];last_lane[k]=int(m.lane);last_model[k]=int(m.mult);last_phase[k]=int(m.phase);
         }
         c.pending=b;
@@ -174,8 +234,8 @@ struct Engine {
         if(addr)++tagged[k];else ++untagged[k];last_period[k]=period;
         // Native events can be simultaneous (DMA/control timing). Never let
         // nonmonotonic events poison time lookup.
-        if(!c.events.empty()&&t<=c.events.back().time){finish(k,c.events.size());return;}
-        if(c.pending<c.events.size()){
+        if(!c.events.empty()&&t<=c.events.back().time){if(!whole)finish(k,c.events.size());return;}
+        if(!whole&&c.pending<c.events.size()){
             auto& prev=c.events.back();
             bool cont=addr&&prev.addr&&same_region(addr,prev.addr)&&addr==prev.addr+1;
             // The 1x model may use either half of a slot. Split at midpoint.
@@ -183,9 +243,10 @@ struct Engine {
             if(!cont)finish(k,c.events.size());
         }
         Event e;e.time=t;e.period=period;e.addr=addr;e.dac=byte_signed(unsigned(dac)&255);e.route=route;e.shift=shift;e.gain=gain;e.capture_limit=capture_limit;c.events.push_back(e);
-        if(!addr||c.events.size()-c.pending>=chunk)finish(k,c.events.size());
+        if(!whole&&(!addr||c.events.size()-c.pending>=chunk))finish(k,c.events.size());
         // Bound memory even if a frontend stops draining sound.
         while(c.events.size()>16384&&c.pending>1){c.events.pop_front();--c.pending;}
+        if(whole&&c.events.size()>16384){c.events.pop_front();if(c.pending)--c.pending;c.run=0;}
     }
     bool sample(std::int64_t i,unsigned seg,unsigned l,double& v)const{
         if(i<0)return false;
@@ -212,6 +273,7 @@ struct Engine {
         ++calls;native.push_back(std::move(p));
         if(native.size()<=delay_packets){out.fill(0);++priming;return out;}
         const Native q=std::move(native.front());native.pop_front();out=q.mix;
+        if(whole)for(unsigned k=0;k<2;++k)map_pending(k,double(q.start+packet+ramp+2));
         std::array<std::array<Candidate,packet+ramp>,2> c{};
         std::array<std::array<double,packet>,2> weights{};
         for(unsigned k=0;k<2;++k){
@@ -231,9 +293,9 @@ struct Engine {
         return out;
     }
 };
-inline Engine& engine(){static Engine e(true);return e;}
+inline Engine& engine(){static Engine e(true,env_one("VBAM_GS_BOUNDARY_V6"));return e;}
 inline void reset(){if(active())engine().reset();}
 inline void clock_reset(){if(active())engine().reset(true);}
 inline unsigned epoch(){return active()?engine().epoch:0;}
-inline void capture(Block b,int dst){if(active())engine().push(std::move(b),dst);}
+inline void capture(Block b,int dst,const unsigned char* ew=nullptr){if(active())engine().push(std::move(b),dst,ew);}
 } // namespace gs_boundary_pcm
