@@ -2676,6 +2676,9 @@ void doDMA(uint32_t& s, uint32_t& d, uint32_t si, uint32_t di, uint32_t c, int t
         } else {
             while (c != 0) {
                 cpuDmaLast = CPUReadMemory(s);
+#ifndef __LIBRETRO__
+                gs_boundary_pcm::DmaWord gs_dma_word(s,d);
+#endif
                 CPUWriteMemory(d, cpuDmaLast);
                 d += di;
                 s += si;

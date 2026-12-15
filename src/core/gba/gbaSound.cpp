@@ -64,6 +64,9 @@ public:
     void apply_control(int idx);
     void update(int dac);
     void end_frame(blip_time_t);
+#ifndef __LIBRETRO__
+    void gs_sample(int dac, uint32_t addr, unsigned epoch, std::int64_t limit);
+#endif
 
 private:
     Blip_Buffer* output;
@@ -79,6 +82,9 @@ public:
 
     void write_control(int data);
     void write_fifo(int data);
+#ifndef __LIBRETRO__
+    void gs_tag(uint32_t addr);
+#endif
     void timer_overflowed(int which_timer);
 
     // public only so save state routines can access it
@@ -87,6 +93,11 @@ public:
     int writeIndex;
     uint8_t fifo[32];
     int dac;
+#ifndef __LIBRETRO__
+    uint32_t gs_addr[32]{};
+    unsigned gs_epoch[32]{};
+    std::int64_t gs_limit[32]{};
+#endif
 
 private:
     int timer;
@@ -98,6 +109,34 @@ static Gb_Apu* gb_apu;
 static Stereo_Buffer* stereo_buffer;
 
 static Blip_Synth<blip_best_quality, 1> pcm_synth[3]; // 32 kHz, 16 kHz, 8 kHz
+#ifndef __LIBRETRO__
+// Mirror each native FIFO's exact synth offsets into a parallel buffer. The
+// original mixed buffer is untouched, so PSG and unrecognized audio survive.
+static std::unique_ptr<Stereo_Buffer> gs_shadow[2];
+static void gs_clear_shadow(){
+    for(auto& p:gs_shadow)if(p)p->clear();
+    gs_boundary_pcm::clock_reset();
+}
+static void gs_make_shadow(){
+    for(auto& p:gs_shadow)p.reset();
+    if(gs_boundary_pcm::active()&&soundSampleRate==48000){
+        for(auto& p:gs_shadow){
+            p.reset(new Stereo_Buffer);
+            if(p->set_sample_rate(soundSampleRate)){for(auto& q:gs_shadow)q.reset();break;}
+            p->clock_rate(gb_apu->clock_rate);
+        }
+    }
+    gs_boundary_pcm::clock_reset();
+}
+static Blip_Buffer* gs_shadow_output(const Gba_Pcm* self, Blip_Buffer* native){
+    if(!native||!stereo_buffer)return nullptr;
+    const auto& b=gs_shadow[self==&pcm[0].pcm?0:1];if(!b)return nullptr;
+    if(native==stereo_buffer->left())return b->left();
+    if(native==stereo_buffer->right())return b->right();
+    if(native==stereo_buffer->center())return b->center();
+    return nullptr;
+}
+#endif
 
 void Gba_Pcm::init()
 {
@@ -132,6 +171,9 @@ void Gba_Pcm::apply_control(int idx)
         if (output) {
             output->set_modified();
             pcm_synth[0].offset(soundTicks, -last_amp, output);
+#ifndef __LIBRETRO__
+            if(auto* b=gs_shadow_output(this,output)){b->set_modified();pcm_synth[0].offset(soundTicks,-last_amp,b);}
+#endif
         }
         last_amp = 0;
         output = out;
@@ -146,6 +188,9 @@ void Gba_Pcm::end_frame(blip_time_t time)
 
     if (output)
         output->set_modified();
+#ifndef __LIBRETRO__
+    if(auto* b=gs_shadow_output(this,output))b->set_modified();
+#endif
 }
 
 void Gba_Pcm::update(int dac)
@@ -172,10 +217,34 @@ void Gba_Pcm::update(int dac)
             }
 
             pcm_synth[filter].offset(time, delta, output);
+#ifndef __LIBRETRO__
+            if(auto* b=gs_shadow_output(this,output)){b->set_modified();pcm_synth[filter].offset(time,delta,b);}
+#endif
         }
         last_time = time;
     }
 }
+
+#ifndef __LIBRETRO__
+void Gba_Pcm::gs_sample(int dac,uint32_t addr,unsigned epoch,std::int64_t limit)
+{
+    if(!gs_shadow[0]||!gs_shadow[1]||!stereo_buffer)return;
+    auto& e=gs_boundary_pcm::engine();
+    if(epoch!=e.epoch)addr=0;
+    auto* b=stereo_buffer->center();
+    const double unit=double(1u<<BLIP_BUFFER_ACCURACY);
+    const double t=double(e.cursor)+double(b->resampled_time(soundTicks))/unit+b->output_latency();
+    const double period=532.0*double(b->factor_)/unit;
+    const int route=output==stereo_buffer->left()?2:output==stereo_buffer->right()?1:output==stereo_buffer->center()?3:0;
+    e.event(this==&pcm[0].pcm?0:1,t,period,addr,dac,route,shift,soundVolume_,limit);
+}
+void Gba_Pcm_Fifo::gs_tag(uint32_t addr)
+{
+    if(!gs_boundary_pcm::active())return;
+    const auto& state=gs_boundary_pcm::engine();
+    for(unsigned i=0;i<2;++i){auto k=(writeIndex+i)&31;gs_addr[k]=addr?addr+i:0;gs_epoch[k]=state.epoch;gs_limit[k]=state.next_id-1;}
+}
+#endif
 
 void Gba_Pcm_Fifo::timer_overflowed(int which_timer)
 {
@@ -200,6 +269,10 @@ void Gba_Pcm_Fifo::timer_overflowed(int which_timer)
         // Read next sample from FIFO
         count--;
         dac = fifo[readIndex];
+#ifndef __LIBRETRO__
+        if(gs_shadow[0]&&gs_shadow[1])pcm.gs_sample(dac,gs_addr[readIndex],gs_epoch[readIndex],gs_limit[readIndex]);
+        gs_addr[readIndex]=0;gs_epoch[readIndex]=0;gs_limit[readIndex]=-1;
+#endif
         readIndex = (readIndex + 1) & 31;
         pcm.update(dac);
     }
@@ -217,6 +290,9 @@ void Gba_Pcm_Fifo::write_control(int data)
         count = 0;
         dac = 0;
         memset(fifo, 0, sizeof fifo);
+#ifndef __LIBRETRO__
+        std::memset(gs_addr,0,sizeof gs_addr);std::memset(gs_epoch,0,sizeof gs_epoch);std::memset(gs_limit,0,sizeof gs_limit);
+#endif
     }
 
     pcm.apply_control(which);
@@ -303,12 +379,18 @@ void soundEvent16(uint32_t address, uint16_t data)
 
     case FIFOA_L:
     case FIFOA_H:
+#ifndef __LIBRETRO__
+        pcm[0].gs_tag(gs_boundary_pcm::source(address));
+#endif
         pcm[0].write_fifo(data);
         WRITE16LE(&g_ioMem[address], data);
         break;
 
     case FIFOB_L:
     case FIFOB_H:
+#ifndef __LIBRETRO__
+        pcm[1].gs_tag(gs_boundary_pcm::source(address));
+#endif
         pcm[1].write_fifo(data);
         WRITE16LE(&g_ioMem[address], data);
         break;
@@ -338,6 +420,9 @@ static void end_frame(blip_time_t time)
 
     gb_apu->end_frame(time);
     stereo_buffer->end_frame(time);
+#ifndef __LIBRETRO__
+    for(auto& p:gs_shadow)if(p)p->end_frame(time);
+#endif
 }
 
 #ifdef __LIBRETRO__
@@ -368,7 +453,26 @@ void flush_samples(Multi_Buffer* buffer)
         if (soundPaused)
             soundResume();
 
-        auto* gs_output = gs_boundary_live::output(soundFinalWave, soundBufferLen, soundGetSampleRate(), soundGetVolume(), soundGetEnable(), reinterpret_cast<const unsigned char*>(g_rom));
+        auto* gs_output = soundFinalWave;
+        if(gs_boundary_pcm::active()){
+            // Shared flush also serves GB/GBC; never touch their data or clocks.
+            if(gs_boundary::depth()&&gs_shadow[0]&&gs_shadow[1]&&out_buf_size==1600){
+                auto& e=gs_boundary_pcm::engine();gs_boundary_pcm::Native p;
+                p.start=e.cursor;e.cursor+=800;
+                std::memcpy(p.mix.data(),soundFinalWave,soundBufferLen);
+                bool aligned=true;
+                for(unsigned k=0;k<2;++k){
+                    if(gs_shadow[k]->read_samples(reinterpret_cast<blip_sample_t*>(p.pcm[k].data()),out_buf_size)!=out_buf_size)aligned=false;
+                }
+                if(aligned&&gs_boundary::signature(reinterpret_cast<const unsigned char*>(g_rom))){
+                    const auto& o=e.process(std::move(p));gs_output=const_cast<uint16_t*>(o.data());
+                }else if(!aligned){
+                    // Avoid invalid subtraction if native and shadow lengths diverge.
+                    // Leave native playback intact until the next normal sound reset.
+                    for(auto& b:gs_shadow)b.reset();e.reset();
+                }
+            }
+        }else gs_output=gs_boundary_live::output(soundFinalWave, soundBufferLen, soundGetSampleRate(), soundGetVolume(), soundGetEnable(), reinterpret_cast<const unsigned char*>(g_rom));
         soundDriver->write(gs_output, soundBufferLen);
         systemOnWriteDataToSoundBuffer(gs_output, soundBufferLen);
     }
@@ -441,6 +545,9 @@ static void reset_apu()
 
     if (stereo_buffer)
         stereo_buffer->clear();
+#ifndef __LIBRETRO__
+    gs_clear_shadow();
+#endif
 
     soundTicks = 0;
 }
@@ -453,6 +560,9 @@ void soundShutdown()
 
     delete stereo_buffer;
     stereo_buffer = 0;
+#ifndef __LIBRETRO__
+    for(auto& p:gs_shadow)p.reset();gs_boundary_pcm::clock_reset();
+#endif
 
     delete gb_apu;
     gb_apu = 0;
@@ -735,6 +845,9 @@ void remake_stereo_buffer()
     stereo_buffer = new Stereo_Buffer; // TODO: handle out of memory
     stereo_buffer->set_sample_rate(soundSampleRate); // TODO: handle out of memory
     stereo_buffer->clock_rate(gb_apu->clock_rate);
+#ifndef __LIBRETRO__
+    gs_make_shadow();
+#endif
 
     // Reapply APU register values from g_ioMem
     for (int addr = NR10; addr <= NR52; ++addr) {

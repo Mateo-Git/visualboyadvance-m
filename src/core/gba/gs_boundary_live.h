@@ -3,6 +3,7 @@
 // No changes to game state, native synthesis, FIFO, or the validated DSP kernel.
 #pragma once
 #include "gs_boundary_audio.h"
+#include "gs_boundary_pcm.h"
 #include <limits>
 
 namespace gs_boundary_live {
@@ -173,11 +174,12 @@ struct Live {
     }
 };
 inline Live& live(){static Live v(true,env_one("VBAM_GS_BOUNDARY_V3"));return v;}
-inline void reset(){if(enabled()){std::lock_guard<std::mutex> guard(mutex());live().reset();}}
+inline void reset(){if(enabled()){std::lock_guard<std::mutex> guard(mutex());if(gs_boundary_pcm::active())gs_boundary_pcm::reset();else live().reset();}}
 inline void capture(U32 addr,U32 dst,U32 rem,U32 a,U32 b,U32 r3,U32 r8,U32 lr,const unsigned char* iw,const unsigned char* rom){
     if(!enabled()||!iw||addr!=0x03006fc0u||rem!=176u||r3!=3168u||r8!=0xff00ff00u||lr!=0x80008000u||destination(dst)<0)return;
     const auto p=iw+0x6fc0;if(read32(p)!=a||read32(p+4)!=b||!signature(rom))return;
-    std::lock_guard<std::mutex> guard(mutex());live().push(decode(p),destination(dst));
+    std::lock_guard<std::mutex> guard(mutex());
+    if(gs_boundary_pcm::active())gs_boundary_pcm::capture(decode(p),destination(dst));else live().push(decode(p),destination(dst));
 }
 inline std::uint16_t* output(std::uint16_t* in,int bytes,long rate,double gain,int channels,const unsigned char* rom){
     if(!enabled()||!depth()||!in||bytes!=packet*4||rate!=48000||!signature(rom))return in;
