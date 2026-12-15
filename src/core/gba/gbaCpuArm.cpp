@@ -1,4 +1,9 @@
+#ifndef __LIBRETRO__
+#include "gs_boundary_audio.h"
+#endif
+#ifdef __LIBRETRO__
 #include "gs_hybrid_audio.h"
+#endif
 #include "gs_predac_capture.h"
 #include "core/gba/gba.h"
 
@@ -2844,6 +2849,7 @@ int armExecute()
 
         uint32_t opcode = cpuPrefetch[0];
         // Golden Sun TLA: capture the original packed stereo mix before rounding.
+#ifdef __LIBRETRO__
         // AGFE live PCM enhancement: preserve native voice state and sequencing.
         if (opcode == 0xe3a08e21u && gs_hybrid::enabled())
             gs_hybrid::begin(reg[0].I, reg[2].I, reg[3].I, reg[4].I, reg[5].I,
@@ -2859,6 +2865,14 @@ int armExecute()
                 reg[4].I = gs_hybrid::get32(reinterpret_cast<const unsigned char*>(g_internalRAM) + 0x6fc4);
             }
         }
+#else
+        if (opcode == 0xe08224aeu) {
+            gs_predac::snapshot(reg[0].I, reg[5].I, reg[9].I, reg[2].I, reg[4].I,
+                           reg[3].I, reg[8].I, reg[14].I, reinterpret_cast<const unsigned char*>(g_internalRAM));
+            gs_boundary::capture(reg[0].I, reg[5].I, reg[9].I, reg[2].I, reg[4].I,
+                           reg[3].I, reg[8].I, reg[14].I, reinterpret_cast<const unsigned char*>(g_internalRAM), reinterpret_cast<const unsigned char*>(g_rom));
+        }
+#endif
         cpuPrefetch[0] = cpuPrefetch[1];
 
         busPrefetch = false;

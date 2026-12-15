@@ -1,3 +1,6 @@
+#ifndef __LIBRETRO__
+#include "gs_boundary_audio.h"
+#endif
 #include "core/gba/gba.h"
 
 #include <cmath>
@@ -715,6 +718,10 @@ unsigned int CPUWriteState(uint8_t* data)
 
 bool CPUReadState(const uint8_t* data)
 {
+#ifndef __LIBRETRO__
+    gs_boundary::reset();
+#endif
+
     // Don't really care about version.
     int version = utilReadIntMem(data);
     if (version != SAVE_GAME_VERSION)
@@ -901,6 +908,10 @@ bool CPUWriteMemState(char* memory, int available, long& reserved)
 
 static bool CPUReadState(gzFile gzFile)
 {
+#ifndef __LIBRETRO__
+    gs_boundary::reset();
+#endif
+
     int version = utilReadInt(gzFile);
 
     if (version > SAVE_GAME_VERSION || version < SAVE_GAME_VERSION_1) {
@@ -1076,6 +1087,10 @@ static bool CPUReadState(gzFile gzFile)
 
 bool CPUReadMemState(char* memory, int available)
 {
+#ifndef __LIBRETRO__
+    gs_boundary::reset();
+#endif
+
     gzFile gzFile = utilMemGzOpen(memory, available, "r");
 
     bool res = CPUReadState(gzFile);
@@ -1087,6 +1102,10 @@ bool CPUReadMemState(char* memory, int available)
 
 bool CPUReadState(const char* file)
 {
+#ifndef __LIBRETRO__
+    gs_boundary::reset();
+#endif
+
     gzFile gzFile = utilGzOpen(file, "rb");
 
     if (gzFile == NULL)
@@ -1519,6 +1538,10 @@ bool CPUIsELF(const char* file)
 
 void CPUCleanUp()
 {
+#ifndef __LIBRETRO__
+    gs_boundary::reset();
+#endif
+
 #ifdef PROFILING
     if (profilingTicksReload) {
         profCleanup();
@@ -3717,6 +3740,10 @@ void SetSaveType(int st)
 
 void CPUReset()
 {
+#ifndef __LIBRETRO__
+    gs_boundary::reset();
+#endif
+
     switch (CheckEReaderRegion()) {
     case 1: //US
         EReaderWriteMemory(0x8009134, 0x46C0DFE0);

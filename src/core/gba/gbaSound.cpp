@@ -1,3 +1,6 @@
+#ifndef __LIBRETRO__
+#include "gs_boundary_audio.h"
+#endif
 #include "core/gba/gbaSound.h"
 
 #include <array>
@@ -365,8 +368,9 @@ void flush_samples(Multi_Buffer* buffer)
         if (soundPaused)
             soundResume();
 
-        soundDriver->write(soundFinalWave, soundBufferLen);
-        systemOnWriteDataToSoundBuffer(soundFinalWave, soundBufferLen);
+        auto* gs_output = gs_boundary::output(soundFinalWave, soundBufferLen, soundGetSampleRate(), soundGetVolume());
+        soundDriver->write(gs_output, soundBufferLen);
+        systemOnWriteDataToSoundBuffer(gs_output, soundBufferLen);
     }
 }
 #endif // ! __LIBRETRO__
@@ -392,7 +396,14 @@ void psoundTickfn()
         // Run sound hardware to present
         end_frame(soundTicks);
 
+#ifdef __LIBRETRO__
         flush_samples(stereo_buffer);
+#else
+        {
+            gs_boundary::GbaTick gs_boundary_tick_scope;
+            flush_samples(stereo_buffer);
+        }
+#endif
 
         if (soundFiltering_ != soundFiltering)
             apply_filtering();
