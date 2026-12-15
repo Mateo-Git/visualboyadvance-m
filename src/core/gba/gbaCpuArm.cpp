@@ -1,5 +1,5 @@
 #ifndef __LIBRETRO__
-#include "gs_boundary_audio.h"
+#include "gs_boundary_live.h"
 #endif
 #ifdef __LIBRETRO__
 #include "gs_hybrid_audio.h"
@@ -2869,7 +2869,7 @@ int armExecute()
         if (opcode == 0xe08224aeu) {
             gs_predac::snapshot(reg[0].I, reg[5].I, reg[9].I, reg[2].I, reg[4].I,
                            reg[3].I, reg[8].I, reg[14].I, reinterpret_cast<const unsigned char*>(g_internalRAM));
-            gs_boundary::capture(reg[0].I, reg[5].I, reg[9].I, reg[2].I, reg[4].I,
+            gs_boundary_live::capture(reg[0].I, reg[5].I, reg[9].I, reg[2].I, reg[4].I,
                            reg[3].I, reg[8].I, reg[14].I, reinterpret_cast<const unsigned char*>(g_internalRAM), reinterpret_cast<const unsigned char*>(g_rom));
         }
 #endif

@@ -1,5 +1,5 @@
 #ifndef __LIBRETRO__
-#include "gs_boundary_audio.h"
+#include "gs_boundary_live.h"
 #endif
 #include "core/gba/gba.h"
 
@@ -719,7 +719,7 @@ unsigned int CPUWriteState(uint8_t* data)
 bool CPUReadState(const uint8_t* data)
 {
 #ifndef __LIBRETRO__
-    gs_boundary::reset();
+    gs_boundary_live::reset();
 #endif
 
     // Don't really care about version.
@@ -909,7 +909,7 @@ bool CPUWriteMemState(char* memory, int available, long& reserved)
 static bool CPUReadState(gzFile gzFile)
 {
 #ifndef __LIBRETRO__
-    gs_boundary::reset();
+    gs_boundary_live::reset();
 #endif
 
     int version = utilReadInt(gzFile);
@@ -1088,7 +1088,7 @@ static bool CPUReadState(gzFile gzFile)
 bool CPUReadMemState(char* memory, int available)
 {
 #ifndef __LIBRETRO__
-    gs_boundary::reset();
+    gs_boundary_live::reset();
 #endif
 
     gzFile gzFile = utilMemGzOpen(memory, available, "r");
@@ -1103,7 +1103,7 @@ bool CPUReadMemState(char* memory, int available)
 bool CPUReadState(const char* file)
 {
 #ifndef __LIBRETRO__
-    gs_boundary::reset();
+    gs_boundary_live::reset();
 #endif
 
     gzFile gzFile = utilGzOpen(file, "rb");
@@ -1539,7 +1539,7 @@ bool CPUIsELF(const char* file)
 void CPUCleanUp()
 {
 #ifndef __LIBRETRO__
-    gs_boundary::reset();
+    gs_boundary_live::reset();
 #endif
 
 #ifdef PROFILING
@@ -3741,7 +3741,7 @@ void SetSaveType(int st)
 void CPUReset()
 {
 #ifndef __LIBRETRO__
-    gs_boundary::reset();
+    gs_boundary_live::reset();
 #endif
 
     switch (CheckEReaderRegion()) {

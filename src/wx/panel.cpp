@@ -7,6 +7,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <vector>
 
 #ifdef __WXGTK__
     #include <X11/Xlib.h>
@@ -2274,21 +2276,16 @@ SDLDrawingPanel::SDLDrawingPanel(wxWindow* parent, int _width, int _height)
 
 SDLDrawingPanel::~SDLDrawingPanel()
 {
-    if (did_init)
-    {
-        if (sdlwindow != NULL)
-             SDL_DestroyWindow(sdlwindow);
-
-        if (texture != NULL)
-             SDL_DestroyTexture(texture);
-
-        if (renderer != NULL)
-             SDL_DestroyRenderer(renderer);
-
-        SDL_QuitSubSystem(SDL_INIT_VIDEO);
-
-        did_init = false;
-    }
+    // The window owns the renderer, and the renderer owns its textures.
+    // Release in reverse creation order, including partial initialization.
+    if (texture) SDL_DestroyTexture(texture);
+    if (renderer) SDL_DestroyRenderer(renderer);
+    if (sdlwindow) SDL_DestroyWindow(sdlwindow);
+    if (sdl_video_initialized) SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    texture = nullptr;
+    renderer = nullptr;
+    sdlwindow = nullptr;
+    did_init = false;
 }
 
 void SDLDrawingPanel::EraseBackground(wxEraseEvent& ev)
@@ -2299,7 +2296,8 @@ void SDLDrawingPanel::EraseBackground(wxEraseEvent& ev)
 
 void SDLDrawingPanel::PaintEv(wxPaintEvent& ev)
 {
-    // FIXME: implement
+    wxPaintDC dc(GetWindow());
+    // Validate the paint event even if SDL initialization failed.
     if (!did_init) {
         DrawingPanelInit();
     }
@@ -2320,6 +2318,8 @@ void SDLDrawingPanel::PaintEv(wxPaintEvent& ev)
 
 void SDLDrawingPanel::DrawingPanelInit()
 {
+    if (sdl_init_attempted) return;
+    sdl_init_attempted = true;
     wxString renderer_name = OPTION(kSDLRenderer);
 
 #ifdef ENABLE_SDL3
@@ -2359,7 +2359,7 @@ void SDLDrawingPanel::DrawingPanelInit()
 #endif
 #endif
 
-    DrawingPanel::DrawingPanelInit();
+    // Do not mark did_init until all SDL resources exist.
 
 #ifdef ENABLE_SDL3
     if (SDL_InitSubSystem(SDL_INIT_VIDEO) == false) {
@@ -2370,17 +2370,7 @@ void SDLDrawingPanel::DrawingPanelInit()
         return;
     }
 
-#ifdef ENABLE_SDL3
-    if (SDL_WasInit(SDL_INIT_VIDEO) == false) {
-        if (SDL_Init(SDL_INIT_VIDEO) == false) {
-#else
-    if (SDL_WasInit(SDL_INIT_VIDEO) < 0) {
-        if (SDL_Init(SDL_INIT_VIDEO) < 0) {
-#endif
-            systemScreenMessage(_("Failed to initialize SDL video"));
-            return;
-        }
-    }
+    sdl_video_initialized = true;
 
 #ifdef ENABLE_SDL3
 #ifdef __WXGTK__
@@ -2446,6 +2436,14 @@ void SDLDrawingPanel::DrawingPanelInit()
     renderername = wxString(SDL_GetRendererName(renderer));
     log("SDL renderer: %s", (const char*)renderername.mb_str());
 #else
+#if defined(__WXMSW__) && defined(SDL_HINT_VIDEO_FOREIGN_WINDOW_OPENGL)
+    // SDL2 needs this hint before wrapping a wxWidgets HWND for OpenGL.
+    const char* old_gl_hint = SDL_GetHint(SDL_HINT_VIDEO_FOREIGN_WINDOW_OPENGL);
+    const bool had_gl_hint = old_gl_hint != nullptr;
+    const std::string saved_gl_hint = old_gl_hint ? old_gl_hint : "";
+    if (renderer_name == wxString("opengl"))
+        SDL_SetHintWithPriority(SDL_HINT_VIDEO_FOREIGN_WINDOW_OPENGL, "1", SDL_HINT_OVERRIDE);
+#endif
 #ifdef __WXGTK__
     sdlwindow = SDL_CreateWindowFrom((void *)xid);
 #elif defined(__WXMAC__)
@@ -2453,45 +2451,56 @@ void SDLDrawingPanel::DrawingPanelInit()
 #else
     sdlwindow = SDL_CreateWindowFrom(GetWindow()->GetHandle());
 #endif
+#if defined(__WXMSW__) && defined(SDL_HINT_VIDEO_FOREIGN_WINDOW_OPENGL)
+    if (renderer_name == wxString("opengl")) {
+        if (!sdlwindow) {
+            log("SDL OpenGL foreign window failed: %s", SDL_GetError());
+            SDL_SetHintWithPriority(SDL_HINT_VIDEO_FOREIGN_WINDOW_OPENGL, "0", SDL_HINT_OVERRIDE);
+            sdlwindow = SDL_CreateWindowFrom(GetWindow()->GetHandle());
+        }
+        if (had_gl_hint) SDL_SetHintWithPriority(SDL_HINT_VIDEO_FOREIGN_WINDOW_OPENGL, saved_gl_hint.c_str(), SDL_HINT_OVERRIDE);
+        else SDL_ResetHint(SDL_HINT_VIDEO_FOREIGN_WINDOW_OPENGL);
+    }
+#endif
             
     if (sdlwindow == NULL) {
         systemScreenMessage(_("Failed to create SDL window"));
         return;
     }
 
-    if (OPTION(kSDLRenderer) == wxString("default")) {
-        renderer = SDL_CreateRenderer(sdlwindow, -1, 0);
-        log("SDL renderer: default");
-    } else {
-        for (int i = 0; i < SDL_GetNumRenderDrivers(); i++) {
-            wxString renderer_name = OPTION(kSDLRenderer);
-            SDL_RendererInfo render_info;
-                    
-            SDL_GetRenderDriverInfo(i, &render_info);
-                    
-            if (!strcmp(renderer_name.mb_str(), render_info.name)) {
-                if (!strcmp(render_info.name, "software")) {
-                    renderer = SDL_CreateRenderer(sdlwindow, i, SDL_RENDERER_SOFTWARE);
-                } else {
-                    renderer = SDL_CreateRenderer(sdlwindow, i, SDL_RENDERER_ACCELERATED);
-                }
-                        
-                log("SDL renderer: %s", render_info.name);
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, OPTION(kDispBilinear) ? "1" : "0");
+    if (renderer_name != wxString("default")) {
+        for (int i = 0; i < SDL_GetNumRenderDrivers(); ++i) {
+            SDL_RendererInfo info{};
+            if (SDL_GetRenderDriverInfo(i, &info) != 0 || !info.name) continue;
+            if (renderer_name == wxString::FromUTF8(info.name)) {
+                renderer = SDL_CreateRenderer(sdlwindow, i,
+                    !strcmp(info.name, "software") ? SDL_RENDERER_SOFTWARE : SDL_RENDERER_ACCELERATED);
+                break;
             }
         }
-                
-        if (renderer == NULL) {
-            log("ERROR: Renderer creating failed, using default renderer");
-            renderer = SDL_CreateRenderer(sdlwindow, -1, 0);
+        if (!renderer) log("SDL requested renderer failed: %s", SDL_GetError());
+    }
+    if (!renderer) renderer = SDL_CreateRenderer(sdlwindow, -1, 0);
+    if (!renderer) {
+        log("SDL default renderer failed: %s", SDL_GetError());
+        for (int i = 0; i < SDL_GetNumRenderDrivers(); ++i) {
+            SDL_RendererInfo info{};
+            if (SDL_GetRenderDriverInfo(i, &info) == 0 && info.name && !strcmp(info.name, "software")) {
+                renderer = SDL_CreateRenderer(sdlwindow, i, SDL_RENDERER_SOFTWARE);
+                break;
+            }
         }
     }
-            
-    if (renderer == NULL) {
+    if (!renderer) {
+        log("SDL renderer creation failed: %s", SDL_GetError());
         systemScreenMessage(_("Failed to create SDL renderer"));
         return;
     }
-
-    renderername = OPTION(kSDLRenderer);
+    SDL_RendererInfo actual{};
+    if (SDL_GetRendererInfo(renderer, &actual) == 0 && actual.name)
+        renderername = wxString::FromUTF8(actual.name);
+    log("SDL renderer: %s", (const char*)renderername.mb_str());
 #endif
 
     if (out_8) {
@@ -2553,6 +2562,12 @@ SDL_TEXTUREACCESS_STREAMING, (width * scale), (height * scale));
 #endif
     }
 
+    if (!texture) {
+        log("SDL texture creation failed: %s", SDL_GetError());
+        systemScreenMessage(_("Failed to create SDL texture"));
+        return;
+    }
+
 // Set bilinear or nearest on the texture.
 #ifdef ENABLE_SDL3
 #ifdef HAVE_SDL3_PIXELART
@@ -2590,6 +2605,7 @@ void SDLDrawingPanel::DrawArea()
 
     if (!did_init)
         DrawingPanelInit();
+    if (!did_init || !renderer || !texture || !todraw) return;
             
     if (out_8) {
         srcPitch = std::ceil(width * scale) + 4;
@@ -2605,7 +2621,9 @@ void SDLDrawingPanel::DrawArea()
     SDL_RenderClear(renderer);
 
     if ((renderername == wxString("direct3d")) && (systemColorDepth == 32)) {
-        todraw_argb = (uint32_t *)(todraw + srcPitch);
+        std::vector<uint32_t> converted((srcPitch / 4) * static_cast<size_t>(height * scale));
+        std::memcpy(converted.data(), todraw + srcPitch, converted.size() * sizeof(uint32_t));
+        todraw_argb = converted.data();
             
         for (int i = 0; i < (height * scale); i++) {
             for (int j = 0; j < (width * scale); j++) {
@@ -2616,7 +2634,9 @@ void SDLDrawingPanel::DrawArea()
         if (texture != NULL)
             SDL_UpdateTexture(texture, NULL, todraw_argb, srcPitch);
     } else if ((renderername == wxString("direct3d")) && (systemColorDepth == 16)) {
-        todraw_rgb565 = (uint16_t *)(todraw + srcPitch);
+        std::vector<uint16_t> converted((srcPitch / 2) * static_cast<size_t>(height * scale));
+        std::memcpy(converted.data(), todraw + srcPitch, converted.size() * sizeof(uint16_t));
+        todraw_rgb565 = converted.data();
 
         for (int i = 0; i < (height * scale); i++) {
             for (int j = 0; j < (width * scale); j++) {

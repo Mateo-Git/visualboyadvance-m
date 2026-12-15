@@ -1,5 +1,5 @@
 #ifndef __LIBRETRO__
-#include "gs_boundary_audio.h"
+#include "gs_boundary_live.h"
 #endif
 #include "core/gba/gbaSound.h"
 
@@ -368,7 +368,7 @@ void flush_samples(Multi_Buffer* buffer)
         if (soundPaused)
             soundResume();
 
-        auto* gs_output = gs_boundary::output(soundFinalWave, soundBufferLen, soundGetSampleRate(), soundGetVolume());
+        auto* gs_output = gs_boundary_live::output(soundFinalWave, soundBufferLen, soundGetSampleRate(), soundGetVolume(), soundGetEnable(), reinterpret_cast<const unsigned char*>(g_rom));
         soundDriver->write(gs_output, soundBufferLen);
         systemOnWriteDataToSoundBuffer(gs_output, soundBufferLen);
     }

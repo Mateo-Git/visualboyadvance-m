@@ -66,6 +66,8 @@ protected:
     void DrawingPanelInit() override;
 
 private:
+    bool sdl_init_attempted = false;
+    bool sdl_video_initialized = false;
     SDL_Window *sdlwindow = NULL;
     SDL_Texture *texture = NULL;
     SDL_Renderer *renderer = NULL;
