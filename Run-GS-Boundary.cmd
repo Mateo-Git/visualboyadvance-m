@@ -1,6 +1,7 @@
 @echo off
 setlocal
 set "VBAM_GS_BOUNDARY=1"
+set "VBAM_GS_BOUNDARY_V3="
 set "VBAM_GS_HYBRID="
 set "VBAM_GS_PREDAC="
 set "VBAM_GS_HYBRID_LOG="

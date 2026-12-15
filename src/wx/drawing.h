@@ -66,6 +66,15 @@ protected:
     void DrawingPanelInit() override;
 
 private:
+#if defined(__WXMSW__) && !defined(ENABLE_SDL3)
+    bool sdl_bridge = false;
+    bool sdl_draw_error = false;
+    bool sdl_force_software = false;
+    bool sdl_presented = false;
+    SDL_Texture* sdl_target = nullptr;
+    int sdl_target_w = 0, sdl_target_h = 0;
+    void DrawSDLBridge(wxWindowDC& dc);
+#endif
     bool sdl_init_attempted = false;
     bool sdl_video_initialized = false;
     SDL_Window *sdlwindow = NULL;
