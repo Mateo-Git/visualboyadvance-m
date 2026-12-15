@@ -13,7 +13,6 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 300
     env:
-      VCPKG_BINARY_SOURCES: clear
       VCPKG_DISABLE_METRICS: 1
     steps:
       - uses: actions/checkout@v4
@@ -23,17 +22,54 @@ jobs:
         with:
           arch: x64
       - name: Report MSVC toolchain
+        id: msvc
         shell: pwsh
         run: |
           Write-Host "VCToolsVersion=$env:VCToolsVersion"
           where.exe cl.exe
           where.exe link.exe
+          $compiler = (Get-Command cl.exe -CommandType Application).Source
+          $hash = (Get-FileHash $compiler -Algorithm SHA256).Hash
+          "hash=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - name: Install and test native ZIP tool
+        shell: pwsh
+        run: |
+          choco install zip --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'Info-ZIP installation failed' }
+          $zip = Get-ChildItem "$env:ChocolateyInstall/lib/zip/tools" -Filter zip.exe -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $zip) { $zip = (Get-Command zip.exe -CommandType Application -ErrorAction Stop).Source }
+          $zip = $zip.Replace('\','/')
+          $zipDir = Split-Path -Parent $zip
+          $env:PATH = "$zipDir;$env:PATH"
+          $zipDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "VBAM_ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & $zip -v
+          if ($LASTEXITCODE -ne 0) { throw 'Info-ZIP cannot execute' }
+          $test = Join-Path $env:RUNNER_TEMP 'vbam-zip-test'
+          New-Item -ItemType Directory -Force $test | Out-Null
+          Push-Location $test
+          try {
+            'test' | Set-Content -Encoding ascii sample.txt
+            & $zip -9 -j -q test.zip sample.txt
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path test.zip)) { throw 'ZIP smoke test failed' }
+          } finally { Pop-Location }
+      - name: Restore source-built dependency cache
+        uses: actions/cache/restore@v4
+        id: deps-cache
+        with:
+          path: ${{ runner.temp }}/vbam-vcpkg-binaries
+          key: vbam-predac-vcpkg-2025-10-17-${{ steps.msvc.outputs.hash }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            vbam-predac-vcpkg-2025-10-17-${{ steps.msvc.outputs.hash }}-
       - name: Install pinned vcpkg dependencies from source
         shell: pwsh
         run: |
           $root = Join-Path $env:RUNNER_TEMP 'vbam-vcpkg-2025-10-17'
           git clone --depth 1 --branch 2025.10.17 https://github.com/microsoft/vcpkg.git $root
           if ($LASTEXITCODE -ne 0) { throw 'vcpkg checkout failed' }
+          $cache = Join-Path $env:RUNNER_TEMP 'vbam-vcpkg-binaries'
+          New-Item -ItemType Directory -Force $cache | Out-Null
+          $env:VCPKG_BINARY_SOURCES = "clear;files,$cache,readwrite"
           $env:VCPKG_ROOT = $root
           "VCPKG_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           & "$root/bootstrap-vcpkg.bat" -disableMetrics
@@ -44,18 +80,59 @@ jobs:
             'sdl2', 'libsamplerate', 'wxwidgets', 'nanosvg', 'lua',
             'openal-soft', 'faudio', 'ffmpeg[x264,x265]', 'opengl'
           )
-          & "$root/vcpkg.exe" install @ports --classic --triplet=x64-windows-static --host-triplet=x64-windows --binarysource=clear --clean-after-build
+          & "$root/vcpkg.exe" install @ports --classic --triplet=x64-windows-static --host-triplet=x64-windows --clean-after-build
           if ($LASTEXITCODE -ne 0) { throw 'vcpkg source dependency installation failed' }
           & "$root/vcpkg.exe" list
           if ($LASTEXITCODE -ne 0) { throw 'vcpkg list failed' }
           if (-not (Test-Path "$root/installed/x64-windows-static/share/sdl2")) { throw 'SDL2 installation missing' }
           if (-not (Test-Path "$root/installed/x64-windows/tools/pkgconf/pkgconf.exe")) { throw 'Host pkgconf installation missing' }
+      - name: Save source-built dependency cache before application build
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/vbam-vcpkg-binaries
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
+      - name: Locate wxrc and test resource compiler
+        shell: pwsh
+        run: |
+          $root = $env:VCPKG_ROOT
+          $wxrc = Get-ChildItem "$root/installed/x64-windows-static/tools" -Recurse -File -Filter wxrc.exe | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $wxrc) { throw 'wxrc.exe not found in the installed static wxWidgets tools' }
+          $wxrc = $wxrc.Replace('\','/')
+          $wxdir = Split-Path -Parent $wxrc
+          $env:PATH = "$wxdir;$env:PATH"
+          $wxdir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "VBAM_WXRC=$wxrc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "wxrc=$wxrc; zip=$env:VBAM_ZIP"
+          where.exe zip.exe
+          $test = Join-Path $env:RUNNER_TEMP 'vbam-xrc-test'
+          New-Item -ItemType Directory -Force $test | Out-Null
+          Push-Location $test
+          try {
+            '<?xml version="1.0" encoding="UTF-8"?><resource xmlns="http://www.wxwidgets.org/wxxrc"><object class="wxPanel" name="TestPanel"/></resource>' | Set-Content -Encoding ascii sample.xrc
+            & $wxrc -v -o sample.xrs sample.xrc
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path sample.xrs)) { throw 'wxrc archive smoke test failed' }
+          } finally { Pop-Location }
       - name: Configure VBA-M
         shell: pwsh
         run: |
           $root = $env:VCPKG_ROOT
-          cmake -S . -B build-predac-source -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_TOOLCHAIN_FILE=$root/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_ROOT=$root" -DVCPKG_TARGET_TRIPLET=x64-windows-static -DVCPKG_HOST_TRIPLET=x64-windows -DVCPKG_BINARY_PACKAGES=OFF -DVCPKG_SOURCE_PACKAGES=OFF -DNO_VCPKG_UPDATES=ON -DVCPKG_MANIFEST_MODE=OFF "-DPKG_CONFIG_EXECUTABLE=$root/installed/x64-windows/tools/pkgconf/pkgconf.exe" -DENABLE_SDL3=OFF -DENABLE_WX=ON -DENABLE_XAUDIO2=ON -DENABLE_OPENAL=ON -DENABLE_FFMPEG=ON -DBUILD_TESTING=OFF -DENABLE_LIBRETRO=OFF -DENABLE_LTO=OFF -DUPSTREAM_RELEASE=OFF
+          $env:VCPKG_BINARY_SOURCES = "clear"
+          cmake -S . -B build-predac-source -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_TOOLCHAIN_FILE=$root/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_ROOT=$root" -DVCPKG_TARGET_TRIPLET=x64-windows-static -DVCPKG_HOST_TRIPLET=x64-windows -DVCPKG_BINARY_PACKAGES=OFF -DVCPKG_SOURCE_PACKAGES=OFF -DNO_VCPKG_UPDATES=ON -DVCPKG_MANIFEST_MODE=OFF "-DPKG_CONFIG_EXECUTABLE=$root/installed/x64-windows/tools/pkgconf/pkgconf.exe" "-DZIP_PROGRAM=$env:VBAM_ZIP" "-DwxWidgets_wxrc_EXECUTABLE=$env:VBAM_WXRC" "-DWXRC_EXECUTABLE=$env:VBAM_WXRC" -DENABLE_SDL3=OFF -DENABLE_WX=ON -DENABLE_XAUDIO2=ON -DENABLE_OPENAL=ON -DENABLE_FFMPEG=ON -DBUILD_TESTING=OFF -DENABLE_LIBRETRO=OFF -DENABLE_LTO=OFF -DUPSTREAM_RELEASE=OFF
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Generate actual VBA-M resources first
+        shell: pwsh
+        run: |
+          ninja -C build-predac-source -t commands src/wx/wxvbam.xrs
+          cmake --build build-predac-source --target src/wx/wxvbam.xrs --verbose
+          if ($LASTEXITCODE -ne 0) {
+            Get-ChildItem build-predac-source/src/wx/CMakeFiles -Recurse -File -Filter 'wxvbam.xrs*.bat' | ForEach-Object {
+              Write-Host "--- $($_.FullName) ---"
+              Get-Content $_.FullName
+            }
+            Select-String -Path build-predac-source/CMakeCache.txt -Pattern 'wxrc|ZIP_PROGRAM|VCPKG_ROOT'
+            throw 'Actual VBA-M resource generation failed; see expanded command above'
+          }
+          if (-not (Test-Path build-predac-source/src/wx/wxvbam.xrs)) { throw 'VBA-M resource archive missing' }
       - name: Compile
         run: cmake --build build-predac-source --parallel 4
       - name: Collect executable and runtime files
