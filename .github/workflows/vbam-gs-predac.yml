@@ -14,6 +14,7 @@ jobs:
     timeout-minutes: 300
     env:
       VCPKG_BINARY_SOURCES: clear
+      VCPKG_DISABLE_METRICS: 1
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,10 +28,33 @@ jobs:
           Write-Host "VCToolsVersion=$env:VCToolsVersion"
           where.exe cl.exe
           where.exe link.exe
+      - name: Install pinned vcpkg dependencies from source
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'vbam-vcpkg-2025-10-17'
+          git clone --depth 1 --branch 2025.10.17 https://github.com/microsoft/vcpkg.git $root
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg checkout failed' }
+          $env:VCPKG_ROOT = $root
+          "VCPKG_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & "$root/bootstrap-vcpkg.bat" -disableMetrics
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg bootstrap failed' }
+          $ports = @(
+            'pkgconf:x64-windows', 'zlib', 'bzip2', 'liblzma', 'libpng',
+            'libwebp', 'pcre2', 'pthreads', 'gettext', 'gettext-libintl',
+            'sdl2', 'libsamplerate', 'wxwidgets', 'nanosvg', 'lua',
+            'openal-soft', 'faudio', 'ffmpeg[x264,x265]', 'opengl'
+          )
+          & "$root/vcpkg.exe" install @ports --classic --triplet=x64-windows-static --host-triplet=x64-windows --binarysource=clear --clean-after-build
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg source dependency installation failed' }
+          & "$root/vcpkg.exe" list
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg list failed' }
+          if (-not (Test-Path "$root/installed/x64-windows-static/share/sdl2")) { throw 'SDL2 installation missing' }
+          if (-not (Test-Path "$root/installed/x64-windows/tools/pkgconf/pkgconf.exe")) { throw 'Host pkgconf installation missing' }
       - name: Configure VBA-M
         shell: pwsh
         run: |
-          cmake -S . -B build-predac-source -G Ninja -DCMAKE_BUILD_TYPE=Release -DVCPKG_TARGET_TRIPLET=x64-windows-static -DVCPKG_BINARY_PACKAGES=OFF -DENABLE_WX=ON -DENABLE_XAUDIO2=ON -DBUILD_TESTING=OFF -DENABLE_LIBRETRO=OFF -DENABLE_LTO=OFF -DUPSTREAM_RELEASE=OFF
+          $root = $env:VCPKG_ROOT
+          cmake -S . -B build-predac-source -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_TOOLCHAIN_FILE=$root/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_ROOT=$root" -DVCPKG_TARGET_TRIPLET=x64-windows-static -DVCPKG_HOST_TRIPLET=x64-windows -DVCPKG_BINARY_PACKAGES=OFF -DVCPKG_SOURCE_PACKAGES=OFF -DNO_VCPKG_UPDATES=ON -DVCPKG_MANIFEST_MODE=OFF "-DPKG_CONFIG_EXECUTABLE=$root/installed/x64-windows/tools/pkgconf/pkgconf.exe" -DENABLE_SDL3=OFF -DENABLE_WX=ON -DENABLE_XAUDIO2=ON -DENABLE_OPENAL=ON -DENABLE_FFMPEG=ON -DBUILD_TESTING=OFF -DENABLE_LIBRETRO=OFF -DENABLE_LTO=OFF -DUPSTREAM_RELEASE=OFF
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Compile
         run: cmake --build build-predac-source --parallel 4
