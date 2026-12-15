@@ -7,28 +7,33 @@ def signed(v):
 
 def parse(path, swap=False):
     raw=path.read_bytes()
-    if not raw.startswith(b'GSPRE001') or (len(raw)-8)%20: raise ValueError('Missing or truncated GSPRE001 capture.')
-    l=array.array('h'); r=array.array('h'); runs=collections.Counter(); dest=collections.Counter(); resets=0; gaps=0; last=None; clipped=0; maxabs=0
-    for addr,dst,rem,a,b in struct.iter_unpack('<5I',raw[8:]):
-        runs[rem]+=1; dest[dst>>16]+=1
-        if last is not None:
-            prev_addr,prev_dst,prev_rem=last
-            if addr==0x03006fc0: resets+=1
-            elif addr!=prev_addr+8: gaps+=1
-        last=(addr,dst,rem)
-        for v in (a,b):
-            # Lower lane is routed to second DMA buffer by the inspected converter;
-            # provisional stereo assignment, --swap available for A/B validation.
-            x=signed(v); y=signed(v>>16)
-            if swap: x,y=y,x
-            maxabs=max(maxabs,abs(x),abs(y)); clipped+=(abs(x)>16383)+(abs(y)>16383)
-            l.append(max(-32768,min(32767,x*2))); r.append(max(-32768,min(32767,y*2)))
-    if not l: raise ValueError('No matching mixer instructions recorded.')
-    print(f'Frames: {len(l)}; approximate duration: {len(l)/RATE:.3f}s; buffer resets: {resets}; nonsequential non-reset addresses: {gaps}')
-    print('DMA destination high words:', {hex(k):v for k,v in dest.items()})
-    print(f'Peak raw lane magnitude: {maxabs}; samples outside nominal signed 15-bit range: {clipped}')
-    print('Converter countdown range:',min(runs),max(runs))
-    if gaps: print('WARNING: capture has unexpected address jumps; output is experimental.')
+    record=4+528*4
+    if not raw.startswith(b'GSPRE002') or (len(raw)-8)%record:
+        raise ValueError('Expected complete GSPRE002 mixer blocks; old V1 captures cannot be decoded by this version.')
+    l=array.array('h'); r=array.array('h'); dest=collections.Counter()
+    n=(len(raw)-8)//record
+    if not n: raise ValueError('No complete mixer blocks captured.')
+    last=None; jumps=0; over=0; peak=0; converter_flags=0
+    order=(0x02003a90,0x02003eb0,0x020042d0)
+    for offset in range(8,len(raw),record):
+        dst=struct.unpack_from('<I',raw,offset)[0]
+        if dst not in order: raise ValueError('Unexpected DMA buffer destination.')
+        if last is not None and dst!=order[(order.index(last)+1)%3]: jumps+=1
+        last=dst; dest[dst]+=1
+        for (v,) in struct.iter_unpack('<I',raw[offset+4:offset+record]):
+            a=signed(v); b=signed(v>>16)
+            peak=max(peak,abs(a),abs(b)); over+=(abs(a)>16383)+(abs(b)>16383)
+            rounded=(v+0x00400040)&0xffffffff
+            converter_flags+=bool((rounded^(rounded<<1))&0x80008000)
+            # Retain signed 16-bit values directly; 6 dB lower than V1 gain.
+            # Additional 2 dB headroom protects against interpolation overshoot.
+            a=round(a*0.7943282347); b=round(b*0.7943282347)
+            if swap: a,b=b,a
+            l.append(a);r.append(b)
+    print(f'Complete blocks: {n}; stereo frames: {len(l)}; nominal duration: {len(l)/RATE:.3f}s')
+    print('DMA buffers:',{hex(k):v for k,v in dest.items()},'sequence jumps:',jumps)
+    print('Raw peak:',peak,'lanes outside nominal range:',over,'converter sign/overflow flags:',converter_flags)
+    if jumps: print('WARNING: DMA sequence has discontinuities (e.g. resets, save-state loads or missing blocks).')
     return l,r
 
 def sinc_resample(l,r,rate):

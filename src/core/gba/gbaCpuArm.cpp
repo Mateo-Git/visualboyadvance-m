@@ -2844,8 +2844,8 @@ int armExecute()
         uint32_t opcode = cpuPrefetch[0];
         // Golden Sun TLA: capture the original packed stereo mix before rounding.
         if (opcode == 0xe08224aeu)
-            gs_predac::pair(reg[0].I, reg[5].I, reg[9].I, reg[2].I, reg[4].I,
-                           reg[3].I, reg[8].I, reg[14].I);
+            gs_predac::snapshot(reg[0].I, reg[5].I, reg[9].I, reg[2].I, reg[4].I,
+                           reg[3].I, reg[8].I, reg[14].I, reinterpret_cast<const unsigned char*>(g_internalRAM));
         cpuPrefetch[0] = cpuPrefetch[1];
 
         busPrefetch = false;
