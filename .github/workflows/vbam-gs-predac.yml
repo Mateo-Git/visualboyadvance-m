@@ -1,4 +1,4 @@
-name: VBA-M 2.2.3 GS Audio Production x64
+name: VBA-M 2.2.3 GS Audio V7.1 SDL3 x64
 
 on:
   workflow_dispatch:
@@ -18,6 +18,26 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - name: Verify unchanged V7 audio source
+        shell: pwsh
+        run: |
+          $expected = @{
+            'src/core/gba/gba.cpp' = 'ce4d85aea0069bd40603d3a10325cdff6cc70878ca8123d6d8bc692e914ca6da'
+            'src/core/gba/gbaCpuArm.cpp' = '1bd58ea56a058f6c0d9b369e188d11113af1a28bf182cb27c4ebf3f9181327d2'
+            'src/core/gba/gbaSound.cpp' = '3171e77e446eb4e2bddcf7eb1e69eb1c7da65726af77f478eb07e1c30049cba6'
+            'src/core/gba/gs_boundary_audio.h' = '63363cd0f88b43a3c920a5acd06983ffc29aa04b0de39f13cc1ee91c9804c488'
+            'src/core/gba/gs_boundary_live.h' = 'e75e85e39b61b4fc7f43418ef647bdc056286fe88fb78d76f0540ceadba342f8'
+            'src/core/gba/gs_boundary_pcm.h' = 'cc4c35f23de93873a31415763b3dfe2a75ce09a42186b96937a190a61a589393'
+            'src/core/gba/gs_boundary_sinc.h' = '2e80c81710ce943597e72cb69c650d715e206e3837751841a0b4ac7f7e5023b1'
+          }
+          foreach ($f in $expected.Keys) {
+            $content = [IO.File]::ReadAllText((Join-Path $PWD $f)).Replace("`r`n", "`n")
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { $actual = [Convert]::ToHexString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($content))).ToLowerInvariant() }
+            finally { $sha.Dispose() }
+            if ($actual -ne $expected[$f]) { throw "V7 audio source mismatch: $f" }
+          }
+          Write-Host 'All seven V7 audio source files verified.'
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
@@ -58,8 +78,9 @@ jobs:
         id: deps-cache
         with:
           path: ${{ runner.temp }}/vbam-vcpkg-binaries
-          key: vbam-predac-vcpkg-2025-10-17-${{ steps.msvc.outputs.hash }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: vbam-predac-vcpkg-2025-10-17-sdl342-${{ steps.msvc.outputs.hash }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
+            vbam-predac-vcpkg-2025-10-17-sdl342-${{ steps.msvc.outputs.hash }}-
             vbam-predac-vcpkg-2025-10-17-${{ steps.msvc.outputs.hash }}-
       - name: Install pinned vcpkg dependencies from source
         shell: pwsh
@@ -67,6 +88,20 @@ jobs:
           $root = Join-Path $env:RUNNER_TEMP 'vbam-vcpkg-2025-10-17'
           git clone --depth 1 --branch 2025.10.17 https://github.com/microsoft/vcpkg.git $root
           if ($LASTEXITCODE -ne 0) { throw 'vcpkg checkout failed' }
+          # Keep all V7 dependencies pinned, except the SDL3 port. Use the
+          # official vcpkg port for SDL 3.4.2, not a custom SDL source patch.
+          git -C $root fetch --depth 1 https://github.com/microsoft/vcpkg.git refs/tags/2026.02.27
+          if ($LASTEXITCODE -ne 0) { throw 'SDL3 port reference fetch failed' }
+          $overlay = Join-Path $env:RUNNER_TEMP 'vbam-sdl342-overlay'
+          $portArchive = Join-Path $env:RUNNER_TEMP 'vbam-sdl342-port.zip'
+          git -C $root archive --format=zip "--output=$portArchive" FETCH_HEAD ports/sdl3
+          if ($LASTEXITCODE -ne 0) { throw 'SDL3 port export failed' }
+          Expand-Archive -Path $portArchive -DestinationPath $overlay -Force
+          $overlayPorts = Join-Path $overlay 'ports'
+          $port = Get-Content (Join-Path $overlayPorts 'sdl3/vcpkg.json') -Raw | ConvertFrom-Json
+          if ($port.version -ne '3.4.2') { throw 'Unexpected SDL3 port version' }
+          $portfile = Get-Content (Join-Path $overlayPorts 'sdl3/portfile.cmake') -Raw
+          if ($portfile -notmatch 'f5da0573118330ecef40d0cbb0a4a01c03a0c0e376624108ed9abe8769cdf68d8c61868d771ab65dd1666690d2a363e1dd1cd5cca408eb8ac9b9b613caa4af40') { throw 'Unexpected SDL3 source checksum' }
           $cache = Join-Path $env:RUNNER_TEMP 'vbam-vcpkg-binaries'
           New-Item -ItemType Directory -Force $cache | Out-Null
           $env:VCPKG_BINARY_SOURCES = "clear;files,$cache,readwrite"
@@ -80,10 +115,12 @@ jobs:
             'sdl3[vulkan]', 'libsamplerate', 'wxwidgets', 'nanosvg', 'lua',
             'openal-soft', 'faudio', 'ffmpeg[x264,x265]', 'opengl'
           )
-          & "$root/vcpkg.exe" install @ports --classic --triplet=x64-windows-static --host-triplet=x64-windows --clean-after-build
+          & "$root/vcpkg.exe" install @ports --classic --triplet=x64-windows-static --host-triplet=x64-windows "--overlay-ports=$overlayPorts" --clean-after-build
           if ($LASTEXITCODE -ne 0) { throw 'vcpkg source dependency installation failed' }
-          & "$root/vcpkg.exe" list
+          $installed = & "$root/vcpkg.exe" list
           if ($LASTEXITCODE -ne 0) { throw 'vcpkg list failed' }
+          $installed | Write-Host
+          if (-not ($installed -match '^sdl3:x64-windows-static\s+3\.4\.2(?:#\d+)?\s')) { throw 'SDL 3.4.2 was not installed for the target triplet' }
           if (-not (Test-Path "$root/installed/x64-windows-static/share/sdl3")) { throw 'SDL3 installation missing' }
           if (-not (Test-Path "$root/installed/x64-windows/tools/pkgconf/pkgconf.exe")) { throw 'Host pkgconf installation missing' }
       - name: Save source-built dependency cache before application build
@@ -117,8 +154,13 @@ jobs:
         run: |
           $root = $env:VCPKG_ROOT
           $env:VCPKG_BINARY_SOURCES = "clear"
-          cmake -S . -B build-predac-source -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_TOOLCHAIN_FILE=$root/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_ROOT=$root" -DVCPKG_TARGET_TRIPLET=x64-windows-static -DVCPKG_HOST_TRIPLET=x64-windows -DVCPKG_BINARY_PACKAGES=OFF -DVCPKG_SOURCE_PACKAGES=OFF -DNO_VCPKG_UPDATES=ON -DVCPKG_MANIFEST_MODE=OFF "-DPKG_CONFIG_EXECUTABLE=$root/installed/x64-windows/tools/pkgconf/pkgconf.exe" "-DZIP_PROGRAM=$env:VBAM_ZIP" "-DwxWidgets_wxrc_EXECUTABLE=$env:VBAM_WXRC" "-DWXRC_EXECUTABLE=$env:VBAM_WXRC" -DENABLE_SDL3=ON -DENABLE_SDL2=OFF -DENABLE_WX=ON -DENABLE_XAUDIO2=ON -DENABLE_OPENAL=ON -DENABLE_FFMPEG=ON -DBUILD_TESTING=OFF -DENABLE_LIBRETRO=OFF -DENABLE_LTO=OFF -DUPSTREAM_RELEASE=OFF
+          cmake -S . -B build-predac-source -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_TOOLCHAIN_FILE=$root/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_ROOT=$root" -DVCPKG_TARGET_TRIPLET=x64-windows-static -DVCPKG_HOST_TRIPLET=x64-windows -DVCPKG_BINARY_PACKAGES=OFF -DVCPKG_SOURCE_PACKAGES=OFF -DNO_VCPKG_UPDATES=ON -DVCPKG_MANIFEST_MODE=OFF "-DPKG_CONFIG_EXECUTABLE=$root/installed/x64-windows/tools/pkgconf/pkgconf.exe" "-DZIP_PROGRAM=$env:VBAM_ZIP" "-DwxWidgets_wxrc_EXECUTABLE=$env:VBAM_WXRC" "-DWXRC_EXECUTABLE=$env:VBAM_WXRC" "-DSDL3_DIR=$root/installed/x64-windows-static/share/sdl3" -DENABLE_SDL3=ON -DENABLE_SDL2=OFF -DENABLE_WX=ON -DENABLE_XAUDIO2=ON -DENABLE_OPENAL=ON -DENABLE_FFMPEG=ON -DBUILD_TESTING=OFF -DENABLE_LIBRETRO=OFF -DENABLE_LTO=OFF -DUPSTREAM_RELEASE=OFF
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cmakeCache = Get-Content build-predac-source/CMakeCache.txt -Raw
+          if ($cmakeCache -notmatch '(?m)^ENABLE_SDL3:BOOL=ON\r?$') { throw 'SDL3 is not enabled' }
+          $sdlDir = "$root/installed/x64-windows-static/share/sdl3".Replace('\','/')
+          $normalizedCache = $cmakeCache.Replace('\','/')
+          if ($normalizedCache -notmatch ('(?m)^SDL3_DIR:[^=]+=' + [regex]::Escape($sdlDir) + '/?\r?$')) { throw 'CMake did not select the expected SDL3 installation' }
       - name: Generate actual VBA-M resources first
         shell: pwsh
         run: |
@@ -146,6 +188,6 @@ jobs:
           Get-ChildItem $exe.DirectoryName -File -Filter '*.zip' | Copy-Item -Destination dist/
       - uses: actions/upload-artifact@v4
         with:
-          name: VBA-M-2.2.3-GS-Audio-V7-Windows-x64
+          name: VBA-M-2.2.3-GS-Audio-V7.1-SDL3-Windows-x64
           path: dist/
           if-no-files-found: error
