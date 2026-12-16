@@ -1540,6 +1540,7 @@ void CPUCleanUp()
 {
 #ifndef __LIBRETRO__
     gs_boundary_live::reset();
+    gs_boundary_pcm::set_active(false);
 #endif
 
 #ifdef PROFILING

@@ -1,10 +1,6 @@
 #ifndef __LIBRETRO__
 #include "gs_boundary_live.h"
 #endif
-#ifdef __LIBRETRO__
-#include "gs_hybrid_audio.h"
-#endif
-#include "gs_predac_capture.h"
 #include "core/gba/gba.h"
 
 #include "core/gba/gbaCpu.h"
@@ -2848,27 +2844,9 @@ int armExecute()
             busPrefetchCount = 0x100;
 
         uint32_t opcode = cpuPrefetch[0];
-        // Golden Sun TLA: capture the original packed stereo mix before rounding.
-#ifdef __LIBRETRO__
-        // AGFE live PCM enhancement: preserve native voice state and sequencing.
-        if (opcode == 0xe3a08e21u && gs_hybrid::enabled())
-            gs_hybrid::begin(reg[0].I, reg[2].I, reg[3].I, reg[4].I, reg[5].I,
-                reg[10].I, reg[11].I, reg[12].I, reinterpret_cast<const unsigned char*>(g_internalRAM),
-                reinterpret_cast<const unsigned char*>(g_workRAM), reinterpret_cast<const unsigned char*>(g_rom));
+        // Golden Sun TLA: read-only capture for live V6 PCM reconstruction.
+#ifndef __LIBRETRO__
         if (opcode == 0xe08224aeu) {
-            gs_predac::snapshot(reg[0].I, reg[5].I, reg[9].I, reg[2].I, reg[4].I,
-                           reg[3].I, reg[8].I, reg[14].I, reinterpret_cast<const unsigned char*>(g_internalRAM));
-            if (gs_hybrid::end(reg[0].I, reg[5].I, reg[9].I, reg[2].I, reg[4].I,
-                reg[3].I, reg[8].I, reg[14].I, reinterpret_cast<unsigned char*>(g_internalRAM),
-                reinterpret_cast<const unsigned char*>(g_rom))) {
-                reg[2].I = gs_hybrid::get32(reinterpret_cast<const unsigned char*>(g_internalRAM) + 0x6fc0);
-                reg[4].I = gs_hybrid::get32(reinterpret_cast<const unsigned char*>(g_internalRAM) + 0x6fc4);
-            }
-        }
-#else
-        if (opcode == 0xe08224aeu) {
-            gs_predac::snapshot(reg[0].I, reg[5].I, reg[9].I, reg[2].I, reg[4].I,
-                           reg[3].I, reg[8].I, reg[14].I, reinterpret_cast<const unsigned char*>(g_internalRAM));
             gs_boundary_live::capture(reg[0].I, reg[5].I, reg[9].I, reg[2].I, reg[4].I,
                            reg[3].I, reg[8].I, reg[14].I, reinterpret_cast<const unsigned char*>(g_internalRAM), reinterpret_cast<const unsigned char*>(g_rom), reinterpret_cast<const unsigned char*>(g_workRAM));
         }

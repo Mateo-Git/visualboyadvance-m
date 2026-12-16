@@ -1,4 +1,4 @@
-name: VBA-M 2.2.3 GS PreDAC Capture x64
+name: VBA-M 2.2.3 GS Audio Production x64
 
 on:
   workflow_dispatch:
@@ -77,14 +77,14 @@ jobs:
           $ports = @(
             'pkgconf:x64-windows', 'zlib', 'bzip2', 'liblzma', 'libpng',
             'libwebp', 'pcre2', 'pthreads', 'gettext', 'gettext-libintl',
-            'sdl2', 'libsamplerate', 'wxwidgets', 'nanosvg', 'lua',
+            'sdl3[vulkan]', 'libsamplerate', 'wxwidgets', 'nanosvg', 'lua',
             'openal-soft', 'faudio', 'ffmpeg[x264,x265]', 'opengl'
           )
           & "$root/vcpkg.exe" install @ports --classic --triplet=x64-windows-static --host-triplet=x64-windows --clean-after-build
           if ($LASTEXITCODE -ne 0) { throw 'vcpkg source dependency installation failed' }
           & "$root/vcpkg.exe" list
           if ($LASTEXITCODE -ne 0) { throw 'vcpkg list failed' }
-          if (-not (Test-Path "$root/installed/x64-windows-static/share/sdl2")) { throw 'SDL2 installation missing' }
+          if (-not (Test-Path "$root/installed/x64-windows-static/share/sdl3")) { throw 'SDL3 installation missing' }
           if (-not (Test-Path "$root/installed/x64-windows/tools/pkgconf/pkgconf.exe")) { throw 'Host pkgconf installation missing' }
       - name: Save source-built dependency cache before application build
         uses: actions/cache/save@v4
@@ -117,7 +117,7 @@ jobs:
         run: |
           $root = $env:VCPKG_ROOT
           $env:VCPKG_BINARY_SOURCES = "clear"
-          cmake -S . -B build-predac-source -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_TOOLCHAIN_FILE=$root/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_ROOT=$root" -DVCPKG_TARGET_TRIPLET=x64-windows-static -DVCPKG_HOST_TRIPLET=x64-windows -DVCPKG_BINARY_PACKAGES=OFF -DVCPKG_SOURCE_PACKAGES=OFF -DNO_VCPKG_UPDATES=ON -DVCPKG_MANIFEST_MODE=OFF "-DPKG_CONFIG_EXECUTABLE=$root/installed/x64-windows/tools/pkgconf/pkgconf.exe" "-DZIP_PROGRAM=$env:VBAM_ZIP" "-DwxWidgets_wxrc_EXECUTABLE=$env:VBAM_WXRC" "-DWXRC_EXECUTABLE=$env:VBAM_WXRC" -DENABLE_SDL3=OFF -DENABLE_WX=ON -DENABLE_XAUDIO2=ON -DENABLE_OPENAL=ON -DENABLE_FFMPEG=ON -DBUILD_TESTING=OFF -DENABLE_LIBRETRO=OFF -DENABLE_LTO=OFF -DUPSTREAM_RELEASE=OFF
+          cmake -S . -B build-predac-source -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_TOOLCHAIN_FILE=$root/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_ROOT=$root" -DVCPKG_TARGET_TRIPLET=x64-windows-static -DVCPKG_HOST_TRIPLET=x64-windows -DVCPKG_BINARY_PACKAGES=OFF -DVCPKG_SOURCE_PACKAGES=OFF -DNO_VCPKG_UPDATES=ON -DVCPKG_MANIFEST_MODE=OFF "-DPKG_CONFIG_EXECUTABLE=$root/installed/x64-windows/tools/pkgconf/pkgconf.exe" "-DZIP_PROGRAM=$env:VBAM_ZIP" "-DwxWidgets_wxrc_EXECUTABLE=$env:VBAM_WXRC" "-DWXRC_EXECUTABLE=$env:VBAM_WXRC" -DENABLE_SDL3=ON -DENABLE_SDL2=OFF -DENABLE_WX=ON -DENABLE_XAUDIO2=ON -DENABLE_OPENAL=ON -DENABLE_FFMPEG=ON -DBUILD_TESTING=OFF -DENABLE_LIBRETRO=OFF -DENABLE_LTO=OFF -DUPSTREAM_RELEASE=OFF
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Generate actual VBA-M resources first
         shell: pwsh
@@ -144,9 +144,8 @@ jobs:
           Copy-Item $exe.FullName dist/
           Get-ChildItem $exe.DirectoryName -File -Filter '*.dll' | Copy-Item -Destination dist/
           Get-ChildItem $exe.DirectoryName -File -Filter '*.zip' | Copy-Item -Destination dist/
-          Copy-Item decode_gs_predac.py, Run-GS-PreDAC.cmd, Run-GS-Boundary.cmd, Run-GS-Boundary-V3.cmd, Run-GS-Boundary-V4.cmd, Run-GS-Boundary-V5.cmd, Run-GS-Original.cmd -Destination dist/
       - uses: actions/upload-artifact@v4
         with:
-          name: VBA-M-2.2.3-GS-Boundary-V6-Windows-x64
+          name: VBA-M-2.2.3-GS-Audio-V7-Windows-x64
           path: dist/
           if-no-files-found: error

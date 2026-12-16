@@ -7,8 +7,6 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <string>
-#include <vector>
 
 #ifdef __WXGTK__
     #include <X11/Xlib.h>
@@ -2271,26 +2269,26 @@ SDLDrawingPanel::SDLDrawingPanel(wxWindow* parent, int _width, int _height)
         systemColorDepth = (OPTION(kBitDepth) + 1) << 3;
     }
 
-#if !defined(__WXMSW__) || defined(ENABLE_SDL3)
     DrawingPanelInit();
-#endif
 }
 
 SDLDrawingPanel::~SDLDrawingPanel()
 {
-    // The window owns the renderer, and the renderer owns its textures.
-    // Release in reverse creation order, including partial initialization.
-#if defined(__WXMSW__) && !defined(ENABLE_SDL3)
-    if (sdl_target) SDL_DestroyTexture(sdl_target);
-#endif
-    if (texture) SDL_DestroyTexture(texture);
-    if (renderer) SDL_DestroyRenderer(renderer);
-    if (sdlwindow) SDL_DestroyWindow(sdlwindow);
-    if (sdl_video_initialized) SDL_QuitSubSystem(SDL_INIT_VIDEO);
-    texture = nullptr;
-    renderer = nullptr;
-    sdlwindow = nullptr;
-    did_init = false;
+    if (did_init)
+    {
+        if (sdlwindow != NULL)
+             SDL_DestroyWindow(sdlwindow);
+
+        if (texture != NULL)
+             SDL_DestroyTexture(texture);
+
+        if (renderer != NULL)
+             SDL_DestroyRenderer(renderer);
+
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+
+        did_init = false;
+    }
 }
 
 void SDLDrawingPanel::EraseBackground(wxEraseEvent& ev)
@@ -2301,8 +2299,7 @@ void SDLDrawingPanel::EraseBackground(wxEraseEvent& ev)
 
 void SDLDrawingPanel::PaintEv(wxPaintEvent& ev)
 {
-    wxPaintDC dc(GetWindow());
-    // Validate the paint event even if SDL initialization failed.
+    // FIXME: implement
     if (!did_init) {
         DrawingPanelInit();
     }
@@ -2317,14 +2314,12 @@ void SDLDrawingPanel::PaintEv(wxPaintEvent& ev)
     }
 
     if (todraw) {
-        DrawArea(dc);
+        DrawArea();
     }
 }
 
 void SDLDrawingPanel::DrawingPanelInit()
 {
-    if (sdl_init_attempted) return;
-    sdl_init_attempted = true;
     wxString renderer_name = OPTION(kSDLRenderer);
 
 #ifdef ENABLE_SDL3
@@ -2364,7 +2359,7 @@ void SDLDrawingPanel::DrawingPanelInit()
 #endif
 #endif
 
-    // Do not mark did_init until all SDL resources exist.
+    DrawingPanel::DrawingPanelInit();
 
 #ifdef ENABLE_SDL3
     if (SDL_InitSubSystem(SDL_INIT_VIDEO) == false) {
@@ -2375,54 +2370,17 @@ void SDLDrawingPanel::DrawingPanelInit()
         return;
     }
 
-    sdl_video_initialized = true;
-
-#if defined(__WXMSW__) && !defined(ENABLE_SDL3)
-    // SDL2 on Windows: render using an SDL-owned window/context and a target
-    // texture. wx presents the resulting pixels; no foreign HWND or WGL
-    // pixel-format sharing, focus theft or competing window procedures.
-    // The selected SDL driver still performs texture scaling/rendering.
-    {
-        const int fw = static_cast<int>(std::ceil(width * scale));
-        const int fh = static_cast<int>(std::ceil(height * scale));
-        SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, OPTION(kDispBilinear) ? "1" : "0");
-        const auto create = [&](int index, const char* name, Uint32 flags) -> bool {
-            const Uint32 wf = SDL_WINDOW_HIDDEN | ((!strcmp(name,"opengl") || !strcmp(name,"opengles2")) ? SDL_WINDOW_OPENGL : 0);
-            sdlwindow = SDL_CreateWindow("VBA-M SDL render target", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, fw, fh, wf);
-            if (sdlwindow) renderer = SDL_CreateRenderer(sdlwindow, index, flags | SDL_RENDERER_TARGETTEXTURE);
-            if (renderer && SDL_RenderTargetSupported(renderer)) {
-                texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, fw, fh);
-                if (texture && SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_NONE) == 0) return true;
-            }
-            log("SDL bridge driver %s failed: %s", name, SDL_GetError());
-            if (texture) SDL_DestroyTexture(texture);
-            if (renderer) SDL_DestroyRenderer(renderer);
-            if (sdlwindow) SDL_DestroyWindow(sdlwindow);
-            texture = nullptr; renderer = nullptr; sdlwindow = nullptr;
-            return false;
-        };
-        bool ok = false;
-        if (!sdl_force_software && renderer_name != wxString("default")) {
-            for (int i=0; i<SDL_GetNumRenderDrivers(); ++i) {
-                SDL_RendererInfo info{};
-                if (SDL_GetRenderDriverInfo(i,&info)==0 && info.name && renderer_name==wxString::FromUTF8(info.name)) {
-                    ok=create(i,info.name,!strcmp(info.name,"software")?SDL_RENDERER_SOFTWARE:SDL_RENDERER_ACCELERATED);
-                    break;
-                }
-            }
-        }
-        if (!ok && !sdl_force_software) ok=create(-1,"default",0);
-        if (!ok) for(int i=0;i<SDL_GetNumRenderDrivers();++i){
-            SDL_RendererInfo info{};
-            if(SDL_GetRenderDriverInfo(i,&info)==0 && info.name && !strcmp(info.name,"software")) {ok=create(i,info.name,SDL_RENDERER_SOFTWARE);break;}
-        }
-        if (!ok) { systemScreenMessage(_("Failed to create SDL renderer")); return; }
-        SDL_RendererInfo info{};
-        if(SDL_GetRendererInfo(renderer,&info)==0 && info.name)renderername=wxString::FromUTF8(info.name);
-        log("SDL2 Windows target/readback renderer: %s",(const char*)renderername.mb_str());
-        sdl_bridge=true;did_init=true;return;
-    }
+#ifdef ENABLE_SDL3
+    if (SDL_WasInit(SDL_INIT_VIDEO) == false) {
+        if (SDL_Init(SDL_INIT_VIDEO) == false) {
+#else
+    if (SDL_WasInit(SDL_INIT_VIDEO) < 0) {
+        if (SDL_Init(SDL_INIT_VIDEO) < 0) {
 #endif
+            systemScreenMessage(_("Failed to initialize SDL video"));
+            return;
+        }
+    }
 
 #ifdef ENABLE_SDL3
 #ifdef __WXGTK__
@@ -2488,14 +2446,6 @@ void SDLDrawingPanel::DrawingPanelInit()
     renderername = wxString(SDL_GetRendererName(renderer));
     log("SDL renderer: %s", (const char*)renderername.mb_str());
 #else
-#if defined(__WXMSW__) && defined(SDL_HINT_VIDEO_FOREIGN_WINDOW_OPENGL)
-    // SDL2 needs this hint before wrapping a wxWidgets HWND for OpenGL.
-    const char* old_gl_hint = SDL_GetHint(SDL_HINT_VIDEO_FOREIGN_WINDOW_OPENGL);
-    const bool had_gl_hint = old_gl_hint != nullptr;
-    const std::string saved_gl_hint = old_gl_hint ? old_gl_hint : "";
-    if (renderer_name == wxString("opengl"))
-        SDL_SetHintWithPriority(SDL_HINT_VIDEO_FOREIGN_WINDOW_OPENGL, "1", SDL_HINT_OVERRIDE);
-#endif
 #ifdef __WXGTK__
     sdlwindow = SDL_CreateWindowFrom((void *)xid);
 #elif defined(__WXMAC__)
@@ -2503,56 +2453,45 @@ void SDLDrawingPanel::DrawingPanelInit()
 #else
     sdlwindow = SDL_CreateWindowFrom(GetWindow()->GetHandle());
 #endif
-#if defined(__WXMSW__) && defined(SDL_HINT_VIDEO_FOREIGN_WINDOW_OPENGL)
-    if (renderer_name == wxString("opengl")) {
-        if (!sdlwindow) {
-            log("SDL OpenGL foreign window failed: %s", SDL_GetError());
-            SDL_SetHintWithPriority(SDL_HINT_VIDEO_FOREIGN_WINDOW_OPENGL, "0", SDL_HINT_OVERRIDE);
-            sdlwindow = SDL_CreateWindowFrom(GetWindow()->GetHandle());
-        }
-        if (had_gl_hint) SDL_SetHintWithPriority(SDL_HINT_VIDEO_FOREIGN_WINDOW_OPENGL, saved_gl_hint.c_str(), SDL_HINT_OVERRIDE);
-        else SDL_ResetHint(SDL_HINT_VIDEO_FOREIGN_WINDOW_OPENGL);
-    }
-#endif
             
     if (sdlwindow == NULL) {
         systemScreenMessage(_("Failed to create SDL window"));
         return;
     }
 
-    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, OPTION(kDispBilinear) ? "1" : "0");
-    if (renderer_name != wxString("default")) {
-        for (int i = 0; i < SDL_GetNumRenderDrivers(); ++i) {
-            SDL_RendererInfo info{};
-            if (SDL_GetRenderDriverInfo(i, &info) != 0 || !info.name) continue;
-            if (renderer_name == wxString::FromUTF8(info.name)) {
-                renderer = SDL_CreateRenderer(sdlwindow, i,
-                    !strcmp(info.name, "software") ? SDL_RENDERER_SOFTWARE : SDL_RENDERER_ACCELERATED);
-                break;
+    if (OPTION(kSDLRenderer) == wxString("default")) {
+        renderer = SDL_CreateRenderer(sdlwindow, -1, 0);
+        log("SDL renderer: default");
+    } else {
+        for (int i = 0; i < SDL_GetNumRenderDrivers(); i++) {
+            wxString renderer_name = OPTION(kSDLRenderer);
+            SDL_RendererInfo render_info;
+                    
+            SDL_GetRenderDriverInfo(i, &render_info);
+                    
+            if (!strcmp(renderer_name.mb_str(), render_info.name)) {
+                if (!strcmp(render_info.name, "software")) {
+                    renderer = SDL_CreateRenderer(sdlwindow, i, SDL_RENDERER_SOFTWARE);
+                } else {
+                    renderer = SDL_CreateRenderer(sdlwindow, i, SDL_RENDERER_ACCELERATED);
+                }
+                        
+                log("SDL renderer: %s", render_info.name);
             }
         }
-        if (!renderer) log("SDL requested renderer failed: %s", SDL_GetError());
-    }
-    if (!renderer) renderer = SDL_CreateRenderer(sdlwindow, -1, 0);
-    if (!renderer) {
-        log("SDL default renderer failed: %s", SDL_GetError());
-        for (int i = 0; i < SDL_GetNumRenderDrivers(); ++i) {
-            SDL_RendererInfo info{};
-            if (SDL_GetRenderDriverInfo(i, &info) == 0 && info.name && !strcmp(info.name, "software")) {
-                renderer = SDL_CreateRenderer(sdlwindow, i, SDL_RENDERER_SOFTWARE);
-                break;
-            }
+                
+        if (renderer == NULL) {
+            log("ERROR: Renderer creating failed, using default renderer");
+            renderer = SDL_CreateRenderer(sdlwindow, -1, 0);
         }
     }
-    if (!renderer) {
-        log("SDL renderer creation failed: %s", SDL_GetError());
+            
+    if (renderer == NULL) {
         systemScreenMessage(_("Failed to create SDL renderer"));
         return;
     }
-    SDL_RendererInfo actual{};
-    if (SDL_GetRendererInfo(renderer, &actual) == 0 && actual.name)
-        renderername = wxString::FromUTF8(actual.name);
-    log("SDL renderer: %s", (const char*)renderername.mb_str());
+
+    renderername = OPTION(kSDLRenderer);
 #endif
 
     if (out_8) {
@@ -2614,12 +2553,6 @@ SDL_TEXTUREACCESS_STREAMING, (width * scale), (height * scale));
 #endif
     }
 
-    if (!texture) {
-        log("SDL texture creation failed: %s", SDL_GetError());
-        systemScreenMessage(_("Failed to create SDL texture"));
-        return;
-    }
-
 // Set bilinear or nearest on the texture.
 #ifdef ENABLE_SDL3
 #ifdef HAVE_SDL3_PIXELART
@@ -2645,76 +2578,9 @@ void SDLDrawingPanel::OnSize(wxSizeEvent& ev)
         
 void SDLDrawingPanel::DrawArea(wxWindowDC& dc)
 {
-#if defined(__WXMSW__) && !defined(ENABLE_SDL3)
-    if (!did_init) DrawingPanelInit();
-    if (sdl_bridge) { DrawSDLBridge(dc); return; }
-#endif
     (void)dc;
     DrawArea();
 }
-
-#if defined(__WXMSW__) && !defined(ENABLE_SDL3)
-void SDLDrawingPanel::DrawSDLBridge(wxWindowDC& dc)
-{
-    if (!did_init || !renderer || !texture || !todraw) return;
-    if(sdl_force_software && renderername!=wxString("software")) {
-        log("SDL bridge retrying with SDL software renderer");
-        SDL_SetRenderTarget(renderer,nullptr);
-        if(sdl_target)SDL_DestroyTexture(sdl_target);
-        SDL_DestroyTexture(texture);SDL_DestroyRenderer(renderer);SDL_DestroyWindow(sdlwindow);
-        sdl_target=nullptr;texture=nullptr;renderer=nullptr;sdlwindow=nullptr;
-        sdl_target_w=sdl_target_h=0;sdl_presented=false;sdl_bridge=false;did_init=false;sdl_init_attempted=false;
-        if(sdl_video_initialized){SDL_QuitSubSystem(SDL_INIT_VIDEO);sdl_video_initialized=false;}
-        DrawingPanelInit();
-        if(!did_init||!sdl_bridge)return;
-    }
-    int w=0,h=0;GetClientSize(&w,&h);
-    if(w<=0||h<=0)return;
-    const int fw=static_cast<int>(std::ceil(width*scale)),fh=static_cast<int>(std::ceil(height*scale));
-    if(fw<=0||fh<=0)return;
-    auto fail=[&](const char* stage){
-        if(!sdl_draw_error)log("SDL bridge %s failed: %s",stage,SDL_GetError());sdl_draw_error=true;
-        // Retry the SDL software renderer on the next frame. The old target
-        // and renderer remain valid until this draw call exits.
-        if(renderername!=wxString("software"))sdl_force_software=true;
-    };
-    if(!sdl_target || w!=sdl_target_w || h!=sdl_target_h){
-        if(SDL_SetRenderTarget(renderer,nullptr)!=0){fail("reset target");return;}
-        if(sdl_target)SDL_DestroyTexture(sdl_target);
-        sdl_target=SDL_CreateTexture(renderer,SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_TARGET,w,h);
-        if(!sdl_target){fail("create target");return;}
-        sdl_target_w=w;sdl_target_h=h;
-    }
-    // Core buffers: 24-bit unfiltered has no top/right border; other native
-    // depths have one top row. SDL filter output starts after scale rows.
-    const int bpp=systemColorDepth/8;
-    const int pitch=fw*bpp+(bpp==3?0:4);
-    const bool filtered=OPTION(kDispFilter)!=config::Filter::kNone;
-    const auto* src=todraw+(filtered?static_cast<size_t>(std::ceil(pitch*scale)):(bpp==3?0:pitch));
-    std::vector<uint8_t> rgba(static_cast<size_t>(fw)*fh*4);
-    for(int y=0;y<fh;++y)for(int x=0;x<fw;++x){
-        const auto* q=src+static_cast<size_t>(y)*pitch+x*bpp;
-        auto* d=rgba.data()+(static_cast<size_t>(y)*fw+x)*4;
-        if(bpp==1){d[0]=static_cast<uint8_t>(((q[0]>>5)&7)*255/7);d[1]=static_cast<uint8_t>(((q[0]>>2)&7)*255/7);d[2]=static_cast<uint8_t>((q[0]&3)*255/3);}
-        else if(bpp==2){uint16_t v;std::memcpy(&v,q,2);d[0]=static_cast<uint8_t>(((v>>10)&31)*255/31);d[1]=static_cast<uint8_t>(((v>>5)&31)*255/31);d[2]=static_cast<uint8_t>((v&31)*255/31);}
-        else {d[0]=q[0];d[1]=q[1];d[2]=q[2];}
-        d[3]=255;
-    }
-    if(SDL_UpdateTexture(texture,nullptr,rgba.data(),fw*4)!=0){fail("upload");return;}
-    if(SDL_SetRenderTarget(renderer,sdl_target)!=0){fail("select target");return;}
-    bool ok=true;
-    if(SDL_SetRenderDrawColor(renderer,0,0,0,255)!=0 || SDL_RenderClear(renderer)!=0){fail("clear");ok=false;}
-    if(ok && SDL_RenderCopy(renderer,texture,nullptr,nullptr)!=0){fail("render copy");ok=false;}
-    wxImage im(w,h,false);
-    if(ok && (!im.IsOk()||SDL_RenderReadPixels(renderer,nullptr,SDL_PIXELFORMAT_RGB24,im.GetData(),w*3)!=0)){fail("read pixels");ok=false;}
-    if(SDL_SetRenderTarget(renderer,nullptr)!=0){fail("restore target");ok=false;}
-    if(ok){
-        dc.DrawBitmap(wxBitmap(im),0,0);
-        if(!sdl_presented){log("SDL bridge presented %dx%d frame",w,h);sdl_presented=true;}
-        if(sdl_draw_error)log("SDL bridge recovered");sdl_draw_error=false;
-    }
-}
-#endif
 
 void SDLDrawingPanel::DrawArea()
 {
@@ -2724,10 +2590,7 @@ void SDLDrawingPanel::DrawArea()
 
     if (!did_init)
         DrawingPanelInit();
-    if (!did_init || !renderer || !texture || !todraw) return;
-#if defined(__WXMSW__) && !defined(ENABLE_SDL3)
-    if (sdl_bridge) { wxClientDC dc(GetWindow()); DrawSDLBridge(dc); return; }
-#endif
+            
     if (out_8) {
         srcPitch = std::ceil(width * scale) + 4;
     } else if (out_16) {
@@ -2742,9 +2605,7 @@ void SDLDrawingPanel::DrawArea()
     SDL_RenderClear(renderer);
 
     if ((renderername == wxString("direct3d")) && (systemColorDepth == 32)) {
-        std::vector<uint32_t> converted((srcPitch / 4) * static_cast<size_t>(height * scale));
-        std::memcpy(converted.data(), todraw + srcPitch, converted.size() * sizeof(uint32_t));
-        todraw_argb = converted.data();
+        todraw_argb = (uint32_t *)(todraw + srcPitch);
             
         for (int i = 0; i < (height * scale); i++) {
             for (int j = 0; j < (width * scale); j++) {
@@ -2755,9 +2616,7 @@ void SDLDrawingPanel::DrawArea()
         if (texture != NULL)
             SDL_UpdateTexture(texture, NULL, todraw_argb, srcPitch);
     } else if ((renderername == wxString("direct3d")) && (systemColorDepth == 16)) {
-        std::vector<uint16_t> converted((srcPitch / 2) * static_cast<size_t>(height * scale));
-        std::memcpy(converted.data(), todraw + srcPitch, converted.size() * sizeof(uint16_t));
-        todraw_rgb565 = converted.data();
+        todraw_rgb565 = (uint16_t *)(todraw + srcPitch);
 
         for (int i = 0; i < (height * scale); i++) {
             for (int j = 0; j < (width * scale); j++) {
@@ -2769,7 +2628,7 @@ void SDLDrawingPanel::DrawArea()
             SDL_UpdateTexture(texture, NULL, todraw_rgb565, srcPitch);
     } else {
         if (texture != NULL)
-            SDL_UpdateTexture(texture, NULL, todraw + (out_24 && OPTION(kDispFilter)==config::Filter::kNone ? 0 : srcPitch), srcPitch);
+            SDL_UpdateTexture(texture, NULL, todraw + srcPitch, srcPitch);
     }
 
     if (texture != NULL)

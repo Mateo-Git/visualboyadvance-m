@@ -119,7 +119,8 @@ static void gs_clear_shadow(){
 }
 static void gs_make_shadow(){
     for(auto& p:gs_shadow)p.reset();
-    if(gs_boundary_pcm::active()&&soundSampleRate==48000){
+    gs_boundary_pcm::set_active(soundSampleRate==48000&&gs_boundary::signature(reinterpret_cast<const unsigned char*>(g_rom)));
+    if(gs_boundary_pcm::active()){
         for(auto& p:gs_shadow){
             p.reset(new Stereo_Buffer);
             if(p->set_sample_rate(soundSampleRate)){for(auto& q:gs_shadow)q.reset();break;}
@@ -472,7 +473,7 @@ void flush_samples(Multi_Buffer* buffer)
                     for(auto& b:gs_shadow)b.reset();e.reset();
                 }
             }
-        }else gs_output=gs_boundary_live::output(soundFinalWave, soundBufferLen, soundGetSampleRate(), soundGetVolume(), soundGetEnable(), reinterpret_cast<const unsigned char*>(g_rom));
+        }
         soundDriver->write(gs_output, soundBufferLen);
         systemOnWriteDataToSoundBuffer(gs_output, soundBufferLen);
     }
