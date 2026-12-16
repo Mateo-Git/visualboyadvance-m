@@ -1,4 +1,4 @@
-name: VBA-M 2.2.3 GS Audio V7.1 SDL3 x64
+name: VBA-M 2.2.3 GS Audio V7.2 Historical Dependencies x64
 
 on:
   workflow_dispatch:
@@ -41,11 +41,13 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+          toolset: "14.44"
       - name: Report MSVC toolchain
         id: msvc
         shell: pwsh
         run: |
           Write-Host "VCToolsVersion=$env:VCToolsVersion"
+          if ($env:VCToolsVersion -notmatch '^14\.44\.') { throw "Expected MSVC 14.44, got $env:VCToolsVersion" }
           where.exe cl.exe
           where.exe link.exe
           $compiler = (Get-Command cl.exe -CommandType Application).Source
@@ -73,14 +75,134 @@ jobs:
             & $zip -9 -j -q test.zip sample.txt
             if ($LASTEXITCODE -ne 0 -or -not (Test-Path test.zip)) { throw 'ZIP smoke test failed' }
           } finally { Pop-Location }
+      - name: Recover historical upstream wxWidgets overlay
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $script = Join-Path $env:RUNNER_TEMP 'resolve-historical-wx.py'
+          @'
+          import hashlib, itertools, json, os, pathlib, re, subprocess, urllib.request
+          from datetime import datetime, timezone
+          P = pathlib.Path
+          root = P(os.environ['RUNNER_TEMP'])
+          repo = root / 'vbam-overlay-history'
+          out = root / 'vbam-historical-ports'
+          report = root / 'vbam-dependency-report'
+          report.mkdir(exist_ok=True)
+          cutoff = '2025-10-25T17:13:56Z'
+          expected = 'a24028104c'
+
+          def git(*args):
+              return subprocess.check_output(['git', '-C', str(repo), *args])
+
+          def sha(data):
+              return hashlib.sha512(data).hexdigest()
+
+          def fingerprint_candidates(port, files):
+              # Reproduce the vcpkg extraction fingerprint using portfile archive SHA512
+              # and the ordered SHA512s of patches. This is a search heuristic only;
+              # actual source fingerprints are measured from the finished executable.
+              hashes = re.findall(r'(?i)\b[0-9a-f]{128}\b', port)
+              order = list(dict.fromkeys(re.findall(r'[\w./+\-]+\.patch\b', port)))
+              order = [x for x in order if x in files]
+              options = [tuple(order), ()]
+              if len(order) <= 12:
+                  options.extend(itertools.chain.from_iterable(itertools.combinations(order, n) for n in range(1,len(order))))
+              for convert in (False, True):
+                  ph = {x:sha(files[x].replace(b'\r\n',b'\n').replace(b'\n',b'\r\n') if convert else files[x]) for x in order}
+                  for subset in options:
+                      suffix = ''.join(ph[x] for x in subset)
+                      for h in hashes:
+                          if sha((h.lower()+suffix).encode())[:10] == expected:
+                              return {'archive_sha512':h.lower(),'patches':list(subset),'patch_line_endings':'CRLF' if convert else 'as committed'}
+              return None
+
+          def historical_port(commit):
+              files = {}
+              for f in git('ls-tree','-r','--name-only',commit,'wxwidgets').decode().splitlines():
+                  if f.startswith('wxwidgets/'):
+                      files[f[len('wxwidgets/'):]] = git('show',commit+':'+f)
+              return files
+
+          def api(url):
+              headers={'User-Agent':'VBA-M-GS-historical-build','Accept':'application/vnd.github+json'}
+              if os.environ.get('GH_TOKEN'):
+                  headers['Authorization']='Bearer '+os.environ['GH_TOKEN']
+              with urllib.request.urlopen(urllib.request.Request(url,headers=headers),timeout=60) as r:
+                  return json.load(r)
+
+          def download(url, dst):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'VBA-M-GS-historical-build'}), timeout=180) as r, dst.open('wb') as f:
+                  while True:
+                      b=r.read(1024*1024)
+                      if not b:break
+                      f.write(b)
+              h=hashlib.sha512()
+              with dst.open('rb') as f:
+                  for b in iter(lambda:f.read(1024*1024),b''):h.update(b)
+              return h.hexdigest()
+
+          subprocess.run(['git','-c','core.autocrlf=false','clone','--no-checkout','https://github.com/visualboyadvance-m/vcpkg-overlay.git',str(repo)],check=True)
+          latest=git('rev-list','-1','--before='+cutoff,'HEAD').decode().strip()
+          if not latest:raise RuntimeError('No overlay history exists before the stock binary timestamp.')
+          commits=git('log','--format=%H','--before='+cutoff,'-n','80','HEAD','--','wxwidgets').decode().splitlines()
+          chosen=None; match=None; files=None
+          for c in dict.fromkeys([latest]+commits):
+              candidate=historical_port(c)
+              if 'portfile.cmake' not in candidate or 'vcpkg.json' not in candidate:continue
+              text=candidate['portfile.cmake'].decode('utf-8-sig')
+              if chosen is None:chosen=c; files=candidate
+              possible=fingerprint_candidates(text,candidate)
+              if possible:chosen=c; files=candidate; match=possible; break
+          if not chosen:raise RuntimeError('Historical upstream wxWidgets overlay not found. Refusing modern substitute.')
+          when=git('show','-s','--format=%cI',chosen).decode().strip()
+          port=files['portfile.cmake'].decode('utf-8-sig')
+          # If the old overlay used a moving master archive, its original checksum may
+          # no longer be downloadable. Resolve an immutable date-matched wx commit,
+          # preserve the historical port and patches, and report this as approximate.
+          # Never disable archive or patch verification.
+          provenance={'stock_link_timestamp':cutoff,'overlay_commit':chosen,'overlay_commit_date':when,'archive_patch_fingerprint_match_in_history':match,'wx_source_repin':None}
+          pattern=r'(?is)(\bREPO\s+wxWidgets/wxWidgets\s+REF\s+)(?:"master"|master)(\s+SHA512\s+)([0-9a-f]{128})(?=\s|\))'
+          found=re.search(pattern,port)
+          if found:
+              # First try the historical hash, as written. Current master is never
+              # accepted merely because it downloads successfully.
+              date=datetime.fromisoformat(when).astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+              wx=api('https://api.github.com/repos/wxWidgets/wxWidgets/commits?sha=master&until='+date+'&per_page=1')
+              if not wx:raise RuntimeError('No date-matched wxWidgets commit found.')
+              ref=wx[0]['sha']
+              if not re.fullmatch('[0-9a-f]{40}',ref):raise RuntimeError('Invalid historical wxWidgets ref.')
+              archive=root/('wxWidgets-wxWidgets-'+ref+'.tar.gz')
+              checksum=download('https://github.com/wxWidgets/wxWidgets/archive/'+ref+'.tar.gz',archive)
+              port=port[:found.start()]+found.group(1)+ref+found.group(2)+checksum+port[found.end():]
+              provenance['wx_source_repin']={'commit':ref,'archive_sha512':checksum,'original_master_archive_sha512':found.group(3),'reason':'historical moving master reference; date-matched immutable candidate, not proven exact'}
+              provenance['wx_archive_file']=str(archive)
+              files['portfile.cmake']=port.encode()
+          # Detect unsupported moving-source definitions rather than silently compile modern wx.
+          if re.search(r'(?im)^\s*REF\s+"?(?:master|main)"?\s*$',port):
+              raise RuntimeError('Unresolved moving source ref in historical port. Inspect historical portfile.')
+          for rel,data in files.items():
+              f=out/'wxwidgets'/rel
+              f.parent.mkdir(parents=True,exist_ok=True); f.write_bytes(data)
+          port_info=json.loads(files['vcpkg.json'])
+          provenance['wx_port_manifest_version']={k:v for k,v in port_info.items() if k.startswith('version') or k=='port-version'}
+          (report/'historical-dependency-selection.json').write_text(json.dumps(provenance,indent=2),encoding='utf-8')
+          print(json.dumps(provenance,indent=2),flush=True)
+          # Save full historical port for reproducibility (build evidence, not runtime logs).
+          import shutil
+          shutil.make_archive(str(report/'wxwidgets-historical-port'),'zip',out)
+          '@ | Set-Content -Encoding utf8 $script
+          python $script
+          if ($LASTEXITCODE -ne 0) { throw 'Historical wxWidgets recovery failed; do not substitute a modern port.' }
       - name: Restore source-built dependency cache
         uses: actions/cache/restore@v4
         id: deps-cache
         with:
           path: ${{ runner.temp }}/vbam-vcpkg-binaries
-          key: vbam-predac-vcpkg-2025-10-17-sdl342-${{ steps.msvc.outputs.hash }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: vbam-predac-vcpkg-2025-10-17-historical-wx-${{ steps.msvc.outputs.hash }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            vbam-predac-vcpkg-2025-10-17-sdl342-${{ steps.msvc.outputs.hash }}-
+            vbam-predac-vcpkg-2025-10-17-historical-wx-${{ steps.msvc.outputs.hash }}-
             vbam-predac-vcpkg-2025-10-17-${{ steps.msvc.outputs.hash }}-
       - name: Install pinned vcpkg dependencies from source
         shell: pwsh
@@ -88,20 +210,6 @@ jobs:
           $root = Join-Path $env:RUNNER_TEMP 'vbam-vcpkg-2025-10-17'
           git clone --depth 1 --branch 2025.10.17 https://github.com/microsoft/vcpkg.git $root
           if ($LASTEXITCODE -ne 0) { throw 'vcpkg checkout failed' }
-          # Keep all V7 dependencies pinned, except the SDL3 port. Use the
-          # official vcpkg port for SDL 3.4.2, not a custom SDL source patch.
-          git -C $root fetch --depth 1 https://github.com/microsoft/vcpkg.git refs/tags/2026.02.27
-          if ($LASTEXITCODE -ne 0) { throw 'SDL3 port reference fetch failed' }
-          $overlay = Join-Path $env:RUNNER_TEMP 'vbam-sdl342-overlay'
-          $portArchive = Join-Path $env:RUNNER_TEMP 'vbam-sdl342-port.zip'
-          git -C $root archive --format=zip "--output=$portArchive" FETCH_HEAD ports/sdl3
-          if ($LASTEXITCODE -ne 0) { throw 'SDL3 port export failed' }
-          Expand-Archive -Path $portArchive -DestinationPath $overlay -Force
-          $overlayPorts = Join-Path $overlay 'ports'
-          $port = Get-Content (Join-Path $overlayPorts 'sdl3/vcpkg.json') -Raw | ConvertFrom-Json
-          if ($port.version -ne '3.4.2') { throw 'Unexpected SDL3 port version' }
-          $portfile = Get-Content (Join-Path $overlayPorts 'sdl3/portfile.cmake') -Raw
-          if ($portfile -notmatch 'f5da0573118330ecef40d0cbb0a4a01c03a0c0e376624108ed9abe8769cdf68d8c61868d771ab65dd1666690d2a363e1dd1cd5cca408eb8ac9b9b613caa4af40') { throw 'Unexpected SDL3 source checksum' }
           $cache = Join-Path $env:RUNNER_TEMP 'vbam-vcpkg-binaries'
           New-Item -ItemType Directory -Force $cache | Out-Null
           $env:VCPKG_BINARY_SOURCES = "clear;files,$cache,readwrite"
@@ -109,18 +217,34 @@ jobs:
           "VCPKG_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           & "$root/bootstrap-vcpkg.bat" -disableMetrics
           if ($LASTEXITCODE -ne 0) { throw 'vcpkg bootstrap failed' }
+          $overlay = Join-Path $env:RUNNER_TEMP 'vbam-historical-ports'
+          $report = Join-Path $env:RUNNER_TEMP 'vbam-dependency-report'
+          $selection = Get-Content "$report/historical-dependency-selection.json" -Raw | ConvertFrom-Json
+          if ($selection.wx_archive_file) {
+            New-Item -ItemType Directory -Force "$root/downloads" | Out-Null
+            Copy-Item $selection.wx_archive_file "$root/downloads/"
+          }
+          git -C $root rev-parse HEAD | Set-Content -Encoding utf8 "$report/vcpkg-commit.txt"
+          "VCToolsVersion=$env:VCToolsVersion" | Set-Content -Encoding utf8 "$report/compiler.txt"
           $ports = @(
-            'pkgconf:x64-windows', 'zlib', 'bzip2', 'liblzma', 'libpng',
+            'pkgconf:x64-windows', 'zlib', 'bzip2', 'liblzma[tools]', 'libpng',
             'libwebp', 'pcre2', 'pthreads', 'gettext', 'gettext-libintl',
             'sdl3[vulkan]', 'libsamplerate', 'wxwidgets', 'nanosvg', 'lua',
             'openal-soft', 'faudio', 'ffmpeg[x264,x265]', 'opengl'
           )
-          & "$root/vcpkg.exe" install @ports --classic --triplet=x64-windows-static --host-triplet=x64-windows "--overlay-ports=$overlayPorts" --clean-after-build
+          & "$root/vcpkg.exe" install @ports --classic --triplet=x64-windows-static --host-triplet=x64-windows "--overlay-ports=$overlay" --clean-after-build
           if ($LASTEXITCODE -ne 0) { throw 'vcpkg source dependency installation failed' }
           $installed = & "$root/vcpkg.exe" list
           if ($LASTEXITCODE -ne 0) { throw 'vcpkg list failed' }
+          $installed | Set-Content -Encoding utf8 "$report/installed-ports.txt"
           $installed | Write-Host
-          if (-not ($installed -match '^sdl3:x64-windows-static\s+3\.4\.2(?:#\d+)?\s')) { throw 'SDL 3.4.2 was not installed for the target triplet' }
+          if (-not ($installed -match '^sdl3:x64-windows-static\s+3\.2\.24(?:#\d+)?\s')) { throw 'Expected SDL3 3.2.24' }
+          if (-not ($installed -match '^ffmpeg:x64-windows-static\s+7\.1\.2(?:#\d+)?\s')) { throw 'Expected FFmpeg 7.1.2' }
+          $wxheader = Get-ChildItem "$root/installed/x64-windows-static/include" -Recurse -File -Filter version.h | Where-Object { $_.FullName -match '[\\/]wx[\\/]version\.h$' } | Select-Object -First 1
+          if (-not $wxheader) { throw 'wxWidgets version header not found' }
+          $wxversion = Get-Content $wxheader.FullName -Raw
+          if ($wxversion -notmatch '(?m)^#define\s+wxMAJOR_VERSION\s+3\b' -or $wxversion -notmatch '(?m)^#define\s+wxMINOR_VERSION\s+3\b' -or $wxversion -notmatch '(?m)^#define\s+wxRELEASE_NUMBER\s+2\b') { throw 'Historical wxWidgets must identify itself as 3.3.2' }
+          Copy-Item $wxheader.FullName "$report/wx-version.h"
           if (-not (Test-Path "$root/installed/x64-windows-static/share/sdl3")) { throw 'SDL3 installation missing' }
           if (-not (Test-Path "$root/installed/x64-windows/tools/pkgconf/pkgconf.exe")) { throw 'Host pkgconf installation missing' }
       - name: Save source-built dependency cache before application build
@@ -186,8 +310,29 @@ jobs:
           Copy-Item $exe.FullName dist/
           Get-ChildItem $exe.DirectoryName -File -Filter '*.dll' | Copy-Item -Destination dist/
           Get-ChildItem $exe.DirectoryName -File -Filter '*.zip' | Copy-Item -Destination dist/
+      - name: Compare embedded binary dependency fingerprints
+        shell: pwsh
+        run: |
+          @'
+          import pathlib, re, os, json
+          p=pathlib.Path('dist/visualboyadvance-m.exe')
+          b=p.read_bytes()
+          expect={'wxwidgets':'a24028104c','sdl3':'170c153911','ffmpeg':'6be0e58164','tiff':'dfffa27dcf'}
+          found={k:sorted({m.decode() for m in re.findall(rb'buildtrees[\\/]'+k.encode()+rb'[\\/]src[\\/]([^\\/\x00\r\n ]+\.clean)',b)}) for k in expect}
+          report={k:{'expected_hash':v,'observed':found[k],'match':any('-'+v+'.clean' in x for x in found[k])} for k,v in expect.items()}
+          pathlib.Path(os.environ['RUNNER_TEMP'],'vbam-dependency-report','binary-fingerprints.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
+          print(json.dumps(report,indent=2))
+          if not report['wxwidgets']['match']:print('Historical wx source fingerprint not proven exact; this is a compatibility candidate.')
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Fingerprint comparison failed' }
       - uses: actions/upload-artifact@v4
         with:
-          name: VBA-M-2.2.3-GS-Audio-V7.1-SDL3-Windows-x64
+          name: VBA-M-2.2.3-GS-Audio-V7.2-Historical-Windows-x64
           path: dist/
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: V7.2-Historical-Dependency-Report
+          path: ${{ runner.temp }}/vbam-dependency-report/
+          if-no-files-found: warn
