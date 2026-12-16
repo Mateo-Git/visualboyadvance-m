@@ -252,33 +252,100 @@ jobs:
         with:
           path: ${{ runner.temp }}/vbam-vcpkg-binaries
           key: ${{ steps.deps-cache.outputs.cache-primary-key }}
-      - name: Locate wxrc and test resource compiler
+      - name: Locate a working wxrc without changing runtime libraries
         shell: pwsh
         run: |
           $root = $env:VCPKG_ROOT
-          $wxrc = Get-ChildItem "$root/installed/x64-windows-static/tools" -Recurse -File -Filter wxrc.exe | Select-Object -First 1 -ExpandProperty FullName
-          if (-not $wxrc) { throw 'wxrc.exe not found in the installed static wxWidgets tools' }
-          $wxrc = $wxrc.Replace('\','/')
-          $wxdir = Split-Path -Parent $wxrc
-          $env:PATH = "$wxdir;$env:PATH"
-          $wxdir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          "VBAM_WXRC=$wxrc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Write-Host "wxrc=$wxrc; zip=$env:VBAM_ZIP"
-          where.exe zip.exe
+          $report = Join-Path $env:RUNNER_TEMP 'vbam-dependency-report'
           $test = Join-Path $env:RUNNER_TEMP 'vbam-xrc-test'
           New-Item -ItemType Directory -Force $test | Out-Null
-          Push-Location $test
-          try {
-            '<?xml version="1.0" encoding="UTF-8"?><resource xmlns="http://www.wxwidgets.org/wxxrc"><object class="wxPanel" name="TestPanel"/></resource>' | Set-Content -Encoding ascii sample.xrc
-            & $wxrc -v -o sample.xrs sample.xrc
-            if ($LASTEXITCODE -ne 0 -or -not (Test-Path sample.xrs)) { throw 'wxrc archive smoke test failed' }
-          } finally { Pop-Location }
+          '<?xml version="1.0" encoding="UTF-8"?><resource xmlns="http://www.wxwidgets.org/wxxrc"><object class="wxPanel" name="TestPanel"/></resource>' | Set-Content -Path "$test/sample.xrc" -Encoding ascii
+          function Find-Wxrc([string]$prefix) {
+            if (Test-Path -LiteralPath $prefix) {
+              Get-ChildItem -LiteralPath $prefix -Recurse -File -Filter 'wxrc*.exe' -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -notmatch '[\\/]debug[\\/]' } |
+                Sort-Object @{Expression={if ($_.Name -eq 'wxrc.exe') {0} else {1}}}, FullName |
+                Select-Object -ExpandProperty FullName
+            }
+          }
+          function Test-Wxrc([string]$exe, [string]$extraBin) {
+            $oldPath = $env:PATH
+            $env:PATH = "$(Split-Path -Parent $exe);$extraBin;$oldPath"
+            Push-Location $test
+            try {
+              Remove-Item sample.xrs -ErrorAction SilentlyContinue
+              Write-Host "Testing resource compiler: $exe"
+              & $exe -v -o sample.xrs sample.xrc 2>&1 | Out-Host
+              if ($LASTEXITCODE -ne 0 -or -not (Test-Path sample.xrs)) { return $false }
+              $archive = [IO.Compression.ZipFile]::OpenRead((Join-Path $test 'sample.xrs'))
+              try { return ($archive.Entries.Count -gt 0) }
+              finally { $archive.Dispose() }
+            } catch {
+              Write-Host "Resource compiler test failed: $_"
+              return $false
+            } finally {
+              Pop-Location
+              $env:PATH = $oldPath
+            }
+          }
+          $wxrc = $null
+          $toolOrigin = $null
+          $toolBin = ''
+          $staticPrefix = "$root/installed/x64-windows-static"
+          $hostPrefix = "$root/installed/x64-windows"
+          # Search both complete installed triplets, including versioned wxrc filenames.
+          foreach ($prefix in @($staticPrefix, $hostPrefix)) {
+            foreach ($candidate in @(Find-Wxrc $prefix)) {
+              if (Test-Wxrc $candidate "$prefix/bin") {
+                $wxrc = $candidate; $toolOrigin = 'historical dependency installation'; $toolBin = "$prefix/bin"; break
+              }
+            }
+            if ($wxrc) { break }
+          }
+          # Official VBA-M source references this pinned submodule tool for cross builds.
+          if (-not $wxrc) {
+            $bundled = Join-Path $env:GITHUB_WORKSPACE 'win32-deps/wxrc/wxrc.exe'
+            if ((Test-Path -LiteralPath $bundled) -and (Test-Wxrc $bundled (Split-Path -Parent $bundled))) {
+              $wxrc = $bundled; $toolOrigin = 'official win32-deps submodule'; $toolBin = Split-Path -Parent $bundled
+            }
+          }
+          # Last resort: build the previously working stock wxrc from the same pinned
+          # vcpkg checkout in an ISOLATED install tree. Do not change the target wx
+          # headers/libraries or pass this tree to the application CMake configuration.
+          if (-not $wxrc) {
+            Write-Host 'No usable historical or bundled wxrc; installing isolated build-time tool.'
+            $isolated = Join-Path $env:RUNNER_TEMP 'vbam-wxrc-host-only'
+            $env:VCPKG_BINARY_SOURCES = "clear;files,$env:RUNNER_TEMP/vbam-vcpkg-binaries,readwrite"
+            Remove-Item Env:VCPKG_OVERLAY_PORTS -ErrorAction SilentlyContinue
+            & "$root/vcpkg.exe" install wxwidgets --classic --triplet=x64-windows-static --host-triplet=x64-windows "--x-install-root=$isolated" --clean-after-build
+            if ($LASTEXITCODE -ne 0) { throw 'Isolated wxrc build-tool installation failed' }
+            $prefix = "$isolated/x64-windows-static"
+            foreach ($candidate in @(Find-Wxrc $prefix)) {
+              if (Test-Wxrc $candidate "$prefix/bin") {
+                $wxrc = $candidate; $toolOrigin = 'isolated vcpkg 2025.10.17 wxWidgets 3.3.1 build tool only'; $toolBin = "$prefix/bin"; break
+              }
+            }
+          }
+          if (-not $wxrc) { throw 'No usable wxrc found after testing installed, bundled and isolated tools; historical runtime libraries have not been replaced.' }
+          $wxrc = $wxrc.Replace('\','/')
+          $wxdir = Split-Path -Parent $wxrc
+          foreach ($dir in @($toolBin, $wxdir) | Select-Object -Unique) {
+            if ($dir -and (Test-Path -LiteralPath $dir)) {
+              $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+          "VBAM_WXRC=$wxrc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          # v2.2.3's actual Windows CMake branch reads ENV{WXRC}.
+          "WXRC=$wxrc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          @{'path'=$wxrc; 'origin'=$toolOrigin; 'sha256'=(Get-FileHash -LiteralPath $wxrc -Algorithm SHA256).Hash} | ConvertTo-Json | Set-Content -Encoding utf8 "$report/wxrc-tool.json"
+          Write-Host "Using $toolOrigin : $wxrc"
       - name: Configure VBA-M
         shell: pwsh
         run: |
           $root = $env:VCPKG_ROOT
+          $env:WXRC = $env:VBAM_WXRC
           $env:VCPKG_BINARY_SOURCES = "clear"
-          cmake -S . -B build-predac-source -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_TOOLCHAIN_FILE=$root/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_ROOT=$root" -DVCPKG_TARGET_TRIPLET=x64-windows-static -DVCPKG_HOST_TRIPLET=x64-windows -DVCPKG_BINARY_PACKAGES=OFF -DVCPKG_SOURCE_PACKAGES=OFF -DNO_VCPKG_UPDATES=ON -DVCPKG_MANIFEST_MODE=OFF "-DPKG_CONFIG_EXECUTABLE=$root/installed/x64-windows/tools/pkgconf/pkgconf.exe" "-DZIP_PROGRAM=$env:VBAM_ZIP" "-DwxWidgets_wxrc_EXECUTABLE=$env:VBAM_WXRC" "-DWXRC_EXECUTABLE=$env:VBAM_WXRC" "-DSDL3_DIR=$root/installed/x64-windows-static/share/sdl3" -DENABLE_SDL3=ON -DENABLE_SDL2=OFF -DENABLE_WX=ON -DENABLE_XAUDIO2=ON -DENABLE_OPENAL=ON -DENABLE_FFMPEG=ON -DBUILD_TESTING=OFF -DENABLE_LIBRETRO=OFF -DENABLE_LTO=OFF -DUPSTREAM_RELEASE=OFF
+          cmake -S . -B build-predac-source -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_TOOLCHAIN_FILE=$root/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_ROOT=$root" -DVCPKG_TARGET_TRIPLET=x64-windows-static -DVCPKG_HOST_TRIPLET=x64-windows -DVCPKG_BINARY_PACKAGES=OFF -DVCPKG_SOURCE_PACKAGES=OFF -DNO_VCPKG_UPDATES=ON -DVCPKG_MANIFEST_MODE=OFF "-DPKG_CONFIG_EXECUTABLE=$root/installed/x64-windows/tools/pkgconf/pkgconf.exe" "-DZIP_PROGRAM=$env:VBAM_ZIP" "-DwxWidgets_wxrc_EXECUTABLE=$env:VBAM_WXRC" "-DWXRC_EXECUTABLE=$env:VBAM_WXRC" "-DWXRC=$env:VBAM_WXRC" "-DSDL3_DIR=$root/installed/x64-windows-static/share/sdl3" -DENABLE_SDL3=ON -DENABLE_SDL2=OFF -DENABLE_WX=ON -DENABLE_XAUDIO2=ON -DENABLE_OPENAL=ON -DENABLE_FFMPEG=ON -DBUILD_TESTING=OFF -DENABLE_LIBRETRO=OFF -DENABLE_LTO=OFF -DUPSTREAM_RELEASE=OFF
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $cmakeCache = Get-Content build-predac-source/CMakeCache.txt -Raw
           if ($cmakeCache -notmatch '(?m)^ENABLE_SDL3:BOOL=ON\r?$') { throw 'SDL3 is not enabled' }
@@ -299,6 +366,9 @@ jobs:
             throw 'Actual VBA-M resource generation failed; see expanded command above'
           }
           if (-not (Test-Path build-predac-source/src/wx/wxvbam.xrs)) { throw 'VBA-M resource archive missing' }
+          $archive = [IO.Compression.ZipFile]::OpenRead((Join-Path $PWD 'build-predac-source/src/wx/wxvbam.xrs'))
+          try { if ($archive.Entries.Count -eq 0) { throw 'VBA-M resource archive is empty' } }
+          finally { $archive.Dispose() }
       - name: Compile
         run: cmake --build build-predac-source --parallel 4
       - name: Collect executable and runtime files
