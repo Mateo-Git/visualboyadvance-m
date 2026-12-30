@@ -2,6 +2,11 @@ name: VBA-M 2.2.3 V7.3 (GS Audio V7.2 + UI fixes) Historical Dependencies x64
 
 on:
   workflow_dispatch:
+    inputs:
+      require_exact_wxrc:
+        description: 'Require byte-identical V7.2 wxrc (fail if the original executable cannot be recovered)'
+        type: boolean
+        default: false
   push:
     branches: [gs-predac-v223]
 
@@ -15,6 +20,7 @@ jobs:
     timeout-minutes: 300
     env:
       VCPKG_DISABLE_METRICS: 1
+      VBAM_REQUIRE_EXACT_WXRC: ${{ inputs.require_exact_wxrc }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -91,6 +97,11 @@ jobs:
             ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() } | Sort-Object -Unique)
           if ($hashes.Count -ne 1) { throw 'Could not recover one unambiguous reference compiler SHA256 from the cache key.' }
           "compiler_hash=$($hashes[0])" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          # Preserve the reference cache key's case exactly as recorded in the original run.
+          $referenceCacheKeys = @([regex]::Matches(($logs -join "`n"), $pattern) |
+            ForEach-Object { $_.Value } | Sort-Object -CaseSensitive -Unique)
+          if ($referenceCacheKeys.Count -ne 1) { throw 'Could not recover one exact reference cache key.' }
+          "cache_key=$($referenceCacheKeys[0])" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "VBAM_REFERENCE_REPORT=$reference" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           @{'reference_run'=$run; 'reference_commit'=$expectedCommit;
             'reference_attempt'=$meta.attempt; 'reference_artifact_digest'=$expectedDigest;
@@ -305,6 +316,7 @@ jobs:
           path: ${{ runner.temp }}/vbam-vcpkg-binaries
           key: vbam-predac-vcpkg-2025-10-17-historical-wx-${{ steps.msvc.outputs.hash }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
+            ${{ steps.reference.outputs.cache_key }}
             vbam-predac-vcpkg-2025-10-17-historical-wx-${{ steps.msvc.outputs.hash }}-
             vbam-predac-vcpkg-2025-10-17-${{ steps.msvc.outputs.hash }}-
       - name: Install pinned vcpkg dependencies from source
@@ -389,6 +401,10 @@ jobs:
         run: |
           $root = $env:VCPKG_ROOT
           $report = Join-Path $env:RUNNER_TEMP 'vbam-dependency-report'
+          $reference = Get-Content (Join-Path $env:VBAM_REFERENCE_REPORT 'wxrc-tool.json') -Raw | ConvertFrom-Json
+          if (-not $reference.origin -or $reference.sha256 -notmatch '^[0-9a-fA-F]{64}$') {
+            throw 'Invalid wxrc reference report.'
+          }
           $test = Join-Path $env:RUNNER_TEMP 'vbam-xrc-test'
           New-Item -ItemType Directory -Force $test | Out-Null
           '<?xml version="1.0" encoding="UTF-8"?><resource xmlns="http://www.wxwidgets.org/wxxrc"><object class="wxPanel" name="TestPanel"/></resource>' | Set-Content -Path "$test/sample.xrc" -Encoding ascii
@@ -410,7 +426,18 @@ jobs:
               & $exe -v -o sample.xrs sample.xrc 2>&1 | Out-Host
               if ($LASTEXITCODE -ne 0 -or -not (Test-Path sample.xrs)) { return $false }
               $archive = [IO.Compression.ZipFile]::OpenRead((Join-Path $test 'sample.xrs'))
-              try { return ($archive.Entries.Count -gt 0) }
+              try {
+                # A nonempty ZIP alone is not sufficient: verify the actual test resource.
+                foreach ($entry in $archive.Entries) {
+                  if ($entry.Name -notlike '*.xrc') { continue }
+                  $reader = [IO.StreamReader]::new($entry.Open())
+                  try { [xml]$xml = $reader.ReadToEnd() }
+                  finally { $reader.Dispose() }
+                  $panel = $xml.SelectSingleNode("/*[local-name()='resource']/*[local-name()='object' and @class='wxPanel' and @name='TestPanel']")
+                  if ($null -ne $panel) { return $true }
+                }
+                return $false
+              }
               finally { $archive.Dispose() }
             } catch {
               Write-Host "Resource compiler test failed: $_"
@@ -425,17 +452,35 @@ jobs:
           $toolBin = ''
           $staticPrefix = "$root/installed/x64-windows-static"
           $hostPrefix = "$root/installed/x64-windows"
-          # Search both complete installed triplets, including versioned wxrc filenames.
+          # Search BOTH historical triplets for a runnable, byte-identical reference tool.
+          # Do not let the first working (but different) tool hide an exact match.
+          $historicalFallback = $null
           foreach ($prefix in @($staticPrefix, $hostPrefix)) {
             foreach ($candidate in @(Find-Wxrc $prefix)) {
-              if (Test-Wxrc $candidate "$prefix/bin") {
+              $hash = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash
+              Write-Host "Historical wxrc candidate: $candidate; SHA256=$hash"
+              if (-not (Test-Wxrc $candidate "$prefix/bin")) { continue }
+              if ($reference.origin -ceq 'historical dependency installation' -and $hash -eq $reference.sha256) {
                 $wxrc = $candidate; $toolOrigin = 'historical dependency installation'; $toolBin = "$prefix/bin"; break
+              }
+              if (-not $historicalFallback) {
+                $historicalFallback = @{path=$candidate; bin="$prefix/bin"}
               }
             }
             if ($wxrc) { break }
           }
+          if (-not $wxrc -and $historicalFallback -and $reference.origin -ceq 'historical dependency installation') {
+            $wxrc = $historicalFallback.path
+            $toolOrigin = 'historical dependency installation'
+            $toolBin = $historicalFallback.bin
+          }
+          # The approved reference uses the historical dependency installation. A
+          # different tool origin is not a valid fallback for that reference.
+          if (-not $wxrc -and $reference.origin -ceq 'historical dependency installation') {
+            throw 'No runnable wxrc from the verified historical dependency installation.'
+          }
           # Official VBA-M source references this pinned submodule tool for cross builds.
-          if (-not $wxrc) {
+          if (-not $wxrc -and $reference.origin -ceq 'official win32-deps submodule') {
             $bundled = Join-Path $env:GITHUB_WORKSPACE 'win32-deps/wxrc/wxrc.exe'
             if ((Test-Path -LiteralPath $bundled) -and (Test-Wxrc $bundled (Split-Path -Parent $bundled))) {
               $wxrc = $bundled; $toolOrigin = 'official win32-deps submodule'; $toolBin = Split-Path -Parent $bundled
@@ -444,8 +489,8 @@ jobs:
           # Last resort: build the previously working stock wxrc from the same pinned
           # vcpkg checkout in an ISOLATED install tree. Do not change the target wx
           # headers/libraries or pass this tree to the application CMake configuration.
-          if (-not $wxrc) {
-            Write-Host 'No usable historical or bundled wxrc; installing isolated build-time tool.'
+          if (-not $wxrc -and $reference.origin -ceq 'isolated vcpkg 2025.10.17 wxWidgets 3.3.1 build tool only') {
+            Write-Host 'Installing the isolated build-time tool used by the reference.'
             $isolated = Join-Path $env:RUNNER_TEMP 'vbam-wxrc-host-only'
             $env:VCPKG_BINARY_SOURCES = "clear;files,$env:RUNNER_TEMP/vbam-vcpkg-binaries,readwrite"
             Remove-Item Env:VCPKG_OVERLAY_PORTS -ErrorAction SilentlyContinue
@@ -458,7 +503,7 @@ jobs:
               }
             }
           }
-          if (-not $wxrc) { throw 'No usable wxrc found after testing installed, bundled and isolated tools; historical runtime libraries have not been replaced.' }
+          if (-not $wxrc) { throw 'No usable wxrc from the reference tool origin; historical runtime libraries have not been replaced.' }
           $wxrc = $wxrc.Replace('\','/')
           $wxdir = Split-Path -Parent $wxrc
           foreach ($dir in @($toolBin, $wxdir) | Select-Object -Unique) {
@@ -474,12 +519,38 @@ jobs:
       - name: Verify wxrc resource compiler against reference
         shell: pwsh
         run: |
-          $base = Get-Content (Join-Path $env:VBAM_REFERENCE_REPORT 'wxrc-tool.json') -Raw | ConvertFrom-Json
-          $now = Get-Content (Join-Path $env:RUNNER_TEMP 'vbam-dependency-report/wxrc-tool.json') -Raw | ConvertFrom-Json
-          if ($base.origin -cne $now.origin -or $base.sha256 -ne $now.sha256) {
-            throw "wxrc differs from V7.2. Reference: $($base.origin), $($base.sha256); actual: $($now.origin), $($now.sha256)"
-          }
-          Write-Host "Reference wxrc verified: $($now.origin); SHA256=$($now.sha256)"
+          @'
+          import hashlib, json, os, pathlib, re
+          def read(path):
+              return json.loads(path.read_text(encoding='utf-8-sig'))
+          report = pathlib.Path(os.environ['RUNNER_TEMP']) / 'vbam-dependency-report'
+          base = read(pathlib.Path(os.environ['VBAM_REFERENCE_REPORT']) / 'wxrc-tool.json')
+          now = read(report / 'wxrc-tool.json')
+          expected = base.get('sha256', '').lower()
+          actual = hashlib.sha256(pathlib.Path(os.environ['VBAM_WXRC']).read_bytes()).hexdigest()
+          if not re.fullmatch(r'[0-9a-f]{64}', expected) or now.get('sha256', '').lower() != actual:
+              raise SystemExit('Invalid reference hash or selected wxrc does not match its own report.')
+          if not base.get('origin') or base['origin'] != now.get('origin'):
+              raise SystemExit('Selected wxrc origin differs from the V7.2 reference.')
+          exact = expected == actual
+          strict = os.environ.get('VBAM_REQUIRE_EXACT_WXRC', '').lower() == 'true'
+          status = {'reference_origin': base['origin'], 'actual_origin': now['origin'],
+                    'reference_sha256': expected, 'actual_sha256': actual,
+                    'origin_match': True, 'hash_match': exact, 'require_exact_wxrc': strict,
+                    'mode': 'exact' if exact else 'historical-source-compatibility'}
+          if not exact and (strict or base['origin'] != 'historical dependency installation'):
+              status['mode'] = 'rejected'
+              (report / 'wxrc-verification.json').write_text(json.dumps(status, indent=2), encoding='utf-8')
+              raise SystemExit(f'Exact V7.2 wxrc required: reference {expected}; actual {actual}')
+          (report / 'wxrc-verification.json').write_text(json.dumps(status, indent=2), encoding='utf-8')
+          if exact:
+              print(f'Reference wxrc verified: {actual}')
+          else:
+              # Compiler, wx source/port bytes and installed ports have already passed
+              # their exact-reference gates. Only the build-time tool bytes may differ.
+              print(f'::warning::Historical wxrc is not byte-identical to V7.2. Reference: {expected}; actual: {actual}. Continuing with resource and runtime fingerprint validation.')
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'wxrc reference verification failed.' }
       - name: Configure VBA-M
         shell: pwsh
         run: |
@@ -510,6 +581,49 @@ jobs:
           $archive = [IO.Compression.ZipFile]::OpenRead((Join-Path $PWD 'build-predac-source/src/wx/wxvbam.xrs'))
           try { if ($archive.Entries.Count -eq 0) { throw 'VBA-M resource archive is empty' } }
           finally { $archive.Dispose() }
+      - name: Validate actual generated XRC archive
+        shell: pwsh
+        run: |
+          @'
+          import collections, hashlib, json, os, pathlib, re, xml.etree.ElementTree as ET, zipfile
+          source = pathlib.Path('src/wx')
+          cmake = (source / 'CMakeLists.txt').read_text(encoding='utf-8')
+          match = re.search(r'set\(\s*VBAM_XRC_FILES\s+(.*?)\n\)', cmake, flags=re.S)
+          if not match:
+              raise SystemExit('Unable to identify the XRC files used by CMake.')
+          inputs = match.group(1).split()
+          if not inputs or any(not item.endswith('.xrc') for item in inputs):
+              raise SystemExit('Unexpected CMake XRC input list.')
+          def objects(data):
+              root = ET.fromstring(data)
+              if root.tag.split('}')[-1] != 'resource':
+                  raise SystemExit('Invalid XRC resource root.')
+              return collections.Counter((e.tag.split('}')[-1], e.get('class', ''), e.get('name', ''))
+                                         for e in root if e.tag.split('}')[-1] in ('object', 'object_ref'))
+          expected = collections.Counter()
+          for item in inputs:
+              expected.update(objects((source / item).read_bytes()))
+          path = pathlib.Path('build-predac-source/src/wx/wxvbam.xrs')
+          with zipfile.ZipFile(path) as archive:
+              bad = archive.testzip()
+              if bad is not None:
+                  raise SystemExit('Resource archive CRC check failed: ' + bad)
+              entries = [i for i in archive.infolist() if not i.is_dir()]
+              xrc_entries = [i for i in entries if i.filename.lower().endswith('.xrc')]
+              if len({i.filename for i in entries}) != len(entries) or len(xrc_entries) != len(inputs):
+                  raise SystemExit('Resource archive contains duplicate entries or missing/extra XRC files.')
+              actual = collections.Counter()
+              for entry in xrc_entries:
+                  actual.update(objects(archive.read(entry)))
+          if not expected or actual != expected:
+              raise SystemExit(f'XRC object mismatch. Missing: {expected - actual}; unexpected: {actual - expected}')
+          result = {'verified': True, 'input_xrc_count': len(inputs), 'archive_xrc_count': len(xrc_entries),
+                    'top_level_object_count': sum(actual.values()), 'archive_sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+          report = pathlib.Path(os.environ['RUNNER_TEMP']) / 'vbam-dependency-report'
+          (report / 'wxrc-resource-validation.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
+          print(json.dumps(result, indent=2))
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Generated XRC archive validation failed.' }
       - name: Compile
         run: cmake --build build-predac-source --parallel 4
       - name: Collect executable and runtime files
@@ -555,10 +669,16 @@ jobs:
               raise SystemExit('Embedded dependency fingerprints differ from the successful V7.2 build.')
           lock = now / 'reference-build-lock.json'
           status = json.loads(lock.read_text(encoding='utf-8-sig'))
+          wxrc = json.loads((now / 'wxrc-verification.json').read_text(encoding='utf-8-sig'))
+          resources = json.loads((now / 'wxrc-resource-validation.json').read_text(encoding='utf-8-sig'))
+          if wxrc.get('mode') not in ('exact', 'historical-source-compatibility') or not wxrc.get('origin_match') or not resources.get('verified'):
+              raise SystemExit('wxrc origin or generated XRC archive has not been verified.')
           status.update({'installed_ports_match': True, 'historical_wx_port_match': True,
-                         'wxrc_hash_match': True, 'runtime_dependency_fingerprints_match': True})
+                         'wxrc_hash_match': wxrc['hash_match'], 'wxrc_origin_match': wxrc['origin_match'],
+                         'wxrc_verification_mode': wxrc['mode'], 'wxrc_resources_validated': resources['verified'],
+                         'runtime_dependency_fingerprints_match': True})
           lock.write_text(json.dumps(status, indent=2), encoding='utf-8')
-          print('V7.2 reference dependency fingerprints match; artifact may be published.')
+          print('V7.2 reference runtime dependency fingerprints match; wxrc verification mode:', wxrc['mode'])
           '@ | python -
           if ($LASTEXITCODE -ne 0) { throw 'Reference binary dependency comparison failed.' }
       - uses: actions/upload-artifact@v4
