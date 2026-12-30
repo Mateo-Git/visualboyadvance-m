@@ -25,10 +25,13 @@ namespace {
 
 enum class JoyAxisStatus { Neutral = 0, Plus, Minus };
 
-JoyAxisStatus AxisValueToStatus(const int16_t& x) {
-    if (x > 0x1fff)
+JoyAxisStatus AxisValueToStatus(const int16_t& x, const uint8_t axis) {
+    // Right stick Y (axis 3) is used for save/load state shortcuts.
+    // Require almost full travel without changing the other axes.
+    const int16_t threshold = axis == 3 ? 0x7999 : 0x1fff;
+    if (x > threshold)
         return JoyAxisStatus::Plus;
-    if (x < -0x1fff)
+    if (x < -threshold)
         return JoyAxisStatus::Minus;
     return JoyAxisStatus::Neutral;
 }
@@ -436,14 +439,16 @@ void SdlPoller::Notify() {
                 joy_state = FindJoyState(sdl_event.caxis.which);
                 if (joy_state) {
                     event_data = joy_state->ProcessAxisEvent(
-                        sdl_event.caxis.axis, AxisValueToStatus(sdl_event.caxis.value));
+                        sdl_event.caxis.axis,
+                        AxisValueToStatus(sdl_event.caxis.value, sdl_event.caxis.axis));
                 }
 #else
             case SDL_EVENT_GAMEPAD_AXIS_MOTION:
                 joy_state = FindJoyState(sdl_event.gaxis.which);
                 if (joy_state) {
                     event_data = joy_state->ProcessAxisEvent(
-                        sdl_event.gaxis.axis, AxisValueToStatus(sdl_event.gaxis.value));
+                        sdl_event.gaxis.axis,
+                        AxisValueToStatus(sdl_event.gaxis.value, sdl_event.gaxis.axis));
                 }
 #endif
                 break;
@@ -488,9 +493,11 @@ void SdlPoller::Notify() {
                 if (joy_state && !joy_state->is_game_controller()) {
                     event_data = joy_state->ProcessAxisEvent(
 #ifndef ENABLE_SDL3
-                        sdl_event.caxis.axis, AxisValueToStatus(sdl_event.caxis.value));
+                        sdl_event.caxis.axis,
+                        AxisValueToStatus(sdl_event.caxis.value, sdl_event.caxis.axis));
 #else
-                        sdl_event.jaxis.axis, AxisValueToStatus(sdl_event.jaxis.value));
+                        sdl_event.jaxis.axis,
+                        AxisValueToStatus(sdl_event.jaxis.value, sdl_event.jaxis.axis));
 #endif
                 }
                 break;

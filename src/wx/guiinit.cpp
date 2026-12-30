@@ -8,8 +8,11 @@
 #include "wx/wxvbam.h"
 
 #include <cmath>
+#include <map>
+#include <set>
 #include <stdexcept>
 #include <typeinfo>
+#include <vector>
 
 #include <wx/checkbox.h>
 #include <wx/choice.h>
@@ -217,37 +220,135 @@ public:
     wxControl* ce_codes_tc;
     int ce_type;
 
+    // This model belongs only to the dialog. Core indices and CLT ordering
+    // never change when a group is displayed, expanded or collapsed.
+    struct Row {
+        std::vector<int> indices;
+        bool member;
+    };
+    std::vector<Row> rows;
+    std::set<wxString> expanded_groups;
+
+    int CheatCount() const
+    {
+        return isgb ? gbCheatNumber : cheatsNumber;
+    }
+
+    wxString Description(int index) const
+    {
+        return wxString(isgb ? gbCheatList[index].cheatDesc : cheatsList[index].desc,
+            wxConvUTF8);
+    }
+
+    wxString Code(int index) const
+    {
+        return wxString(isgb ? gbCheatList[index].cheatCode : cheatsList[index].codestring,
+            wxConvLibc);
+    }
+
+    bool Enabled(int index) const
+    {
+        return isgb ? gbCheatList[index].enabled : cheatsList[index].enabled;
+    }
+
+    void SetEnabled(int index, bool enabled)
+    {
+        if (Enabled(index) == enabled)
+            return;
+        if (isgb) {
+            if (enabled)
+                gbCheatEnable(index);
+            else
+                gbCheatDisable(index);
+        } else {
+            if (enabled)
+                cheatsEnable(index);
+            else
+                cheatsDisable(index);
+        }
+        *dirty = true;
+    }
+
+    void RefreshChecks()
+    {
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const Row& row = rows[i];
+            size_t enabled = 0;
+            for (int index : row.indices) {
+                if (Enabled(index))
+                    ++enabled;
+            }
+            // A mixed group is visibly labelled, but not checked. Checking
+            // it enables every member; unchecking a full group disables all.
+            wxString desc = Description(row.indices.front());
+            if (row.member)
+                desc.Prepend(wxT("  "));
+            if (enabled != 0 && enabled != row.indices.size())
+                desc += wxT(" ") + _("(partially enabled)");
+            item1.SetId(static_cast<long>(i));
+            item1.SetText(desc);
+            list->SetItem(item1);
+            list->Check(static_cast<long>(i), enabled == row.indices.size());
+        }
+        AdjustDescWidth();
+    }
+
+    void AppendRow(const std::vector<int>& indices, bool member = false)
+    {
+        const long id = static_cast<long>(rows.size());
+        rows.push_back({indices, member});
+        item0.SetId(id);
+        if (indices.size() > 1) {
+            const bool expanded = expanded_groups.count(Description(indices.front())) != 0;
+            item0.SetText(wxString::Format(expanded ? wxT("[-] %d") : wxT("[+] %d"),
+                static_cast<int>(indices.size())) + wxT(" ") + _("codes"));
+        } else {
+            item0.SetText(Code(indices.front()));
+        }
+        list->InsertItem(item0);
+    }
+
     void Reload()
     {
         list->DeleteAllItems();
-        Reload(0);
-    }
-
-    void Reload(int start)
-    {
-        if (isgb) {
-            for (int i = start; i < gbCheatNumber; i++) {
-                item0.SetId(i);
-                item0.SetText(wxString(gbCheatList[i].cheatCode, wxConvLibc));
-                list->InsertItem(item0);
-                item1.SetId(i);
-                item1.SetText(wxString(gbCheatList[i].cheatDesc, wxConvUTF8));
-                list->SetItem(item1);
-                list->Check(i, gbCheatList[i].enabled);
-            }
-        } else {
-            for (int i = start; i < cheatsNumber; i++) {
-                item0.SetId(i);
-                item0.SetText(wxString(cheatsList[i].codestring, wxConvLibc));
-                list->InsertItem(item0);
-                item1.SetId(i);
-                item1.SetText(wxString(cheatsList[i].desc, wxConvUTF8));
-                list->SetItem(item1);
-                list->Check(i, cheatsList[i].enabled);
-            }
+        rows.clear();
+        std::map<wxString, std::vector<int>> groups;
+        for (int i = 0; i < CheatCount(); ++i) {
+            const wxString desc = Description(i);
+            if (!desc.empty())
+                groups[desc].push_back(i);
         }
 
-        AdjustDescWidth();
+        // Groups appear at the first occurrence of their exact nonempty
+        // description; the underlying records remain in their original order.
+        for (int i = 0; i < CheatCount(); ++i) {
+            const wxString desc = Description(i);
+            const auto group = groups.find(desc);
+            if (group == groups.end() || group->second.size() == 1) {
+                AppendRow({i});
+            } else if (group->second.front() == i) {
+                AppendRow(group->second);
+                if (expanded_groups.count(desc)) {
+                    for (int index : group->second)
+                        AppendRow({index}, true);
+                }
+            }
+        }
+        RefreshChecks();
+    }
+
+    bool ValidRow(long row) const
+    {
+        return row >= 0 && static_cast<size_t>(row) < rows.size();
+    }
+
+    void SetRowEnabled(long row, bool enabled)
+    {
+        if (!ValidRow(row))
+            return;
+        for (int index : rows[row].indices)
+            SetEnabled(index, enabled);
+        RefreshChecks();
     }
 
     void Tool(wxCommandEvent& ev)
@@ -306,6 +407,7 @@ public:
                 }
             }
 
+            expanded_groups.clear();
             Reload();
         } break;
 
@@ -336,37 +438,39 @@ public:
         } break;
 
         case wxID_ADD: {
-            int ncheats = isgb ? gbCheatNumber : cheatsNumber;
             ce_codes = wxEmptyString;
             wxDialog* subdlg = GetXRCDialog("CheatEdit");
             dlg->SetWindowStyle(wxCAPTION | wxRESIZE_BORDER);
 
             subdlg->ShowModal();
             AddCheat();
-            Reload(ncheats);
+            Reload();
         } break;
 
         case wxID_REMOVE: {
-            bool asked = false, restore = false;
+            // Deduplicate parent/child selections and remove in descending
+            // core order so removing one record cannot shift another target.
+            std::set<int> selected;
+            for (size_t i = 0; i < rows.size(); ++i) {
+                if (list->GetItemState(static_cast<long>(i), wxLIST_STATE_SELECTED))
+                    selected.insert(rows[i].indices.begin(), rows[i].indices.end());
+            }
+            if (selected.empty())
+                break;
 
-            for (int i = list->GetItemCount() - 1; i >= 0; i--)
-                if (list->GetItemState(i, wxLIST_STATE_SELECTED)) {
-                    list->DeleteItem(i);
-
-                    if (isgb)
-                        gbCheatRemove(i);
-                    else {
-                        if (!asked) {
-                            asked = true;
-                            restore = wxMessageBox(_("Restore old values?"),
-                                          _("Removing cheats"),
-                                          wxYES_NO | wxICON_QUESTION)
-                                == wxYES;
-                        }
-
-                        cheatsDelete(i, restore);
-                    }
-                }
+            bool restore = false;
+            if (!isgb) {
+                restore = wxMessageBox(_("Restore old values?"),
+                              _("Removing cheats"), wxYES_NO | wxICON_QUESTION)
+                    == wxYES;
+            }
+            for (auto it = selected.rbegin(); it != selected.rend(); ++it) {
+                if (isgb)
+                    gbCheatRemove(*it);
+                else
+                    cheatsDelete(*it, restore);
+            }
+            Reload();
         } break;
 
         case wxID_CLEAR:
@@ -386,12 +490,13 @@ public:
                 }
             }
 
+            expanded_groups.clear();
             Reload();
             break;
 
         case wxID_SELECTALL:
-            // FIXME: probably ought to limit to selected items if any items
-            // are selected
+            // Preserve the existing core toggle-all behavior, but refresh
+            // checkboxes through the row model instead of by core index.
             *dirty = true;
 
             if (isgb) {
@@ -402,15 +507,11 @@ public:
                         break;
 
                 if (i < gbCheatNumber)
-                    for (; i < gbCheatNumber; i++) {
+                    for (; i < gbCheatNumber; i++)
                         gbCheatEnable(i);
-                        list->Check(i, true);
-                    }
                 else
-                    for (i = 0; i < gbCheatNumber; i++) {
+                    for (i = 0; i < gbCheatNumber; i++)
                         gbCheatDisable(i);
-                        list->Check(i, false);
-                    }
             } else {
                 int i;
 
@@ -419,53 +520,26 @@ public:
                         break;
 
                 if (i < cheatsNumber)
-                    for (; i < cheatsNumber; i++) {
+                    for (; i < cheatsNumber; i++)
                         cheatsEnable(i);
-                        list->Check(i, true);
-                    }
                 else
-                    for (i = 0; i < cheatsNumber; i++) {
+                    for (i = 0; i < cheatsNumber; i++)
                         cheatsDisable(i);
-                        list->Check(i, false);
-                    }
             }
 
+            RefreshChecks();
             break;
         }
     }
 
     void Check(wxListEvent& ev)
     {
-        int ch = ev.GetIndex();
-
-        if (isgb) {
-            if (!gbCheatList[ch].enabled) {
-                gbCheatEnable(ev.GetIndex());
-                *dirty = true;
-            }
-        } else {
-            if (!cheatsList[ch].enabled) {
-                cheatsEnable(ev.GetIndex());
-                *dirty = true;
-            }
-        }
+        SetRowEnabled(ev.GetIndex(), true);
     }
 
     void UnCheck(wxListEvent& ev)
     {
-        int ch = ev.GetIndex();
-
-        if (isgb) {
-            if (gbCheatList[ch].enabled) {
-                gbCheatDisable(ev.GetIndex());
-                *dirty = true;
-            }
-        } else {
-            if (cheatsList[ch].enabled) {
-                cheatsDisable(ev.GetIndex());
-                *dirty = true;
-            }
-        }
+        SetRowEnabled(ev.GetIndex(), false);
     }
 
     void AddCheat()
@@ -527,7 +601,20 @@ public:
 
     void Edit(wxListEvent& ev)
     {
-        int id = ev.GetIndex();
+        const long row = ev.GetIndex();
+        if (!ValidRow(row))
+            return;
+        const int id = rows[row].indices.front();
+        if (rows[row].indices.size() > 1) {
+            const wxString desc = Description(id);
+            if (!expanded_groups.erase(desc))
+                expanded_groups.insert(desc);
+            Reload();
+            list->SetItemState(row, wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED,
+                wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED);
+            list->EnsureVisible(row);
+            return;
+        }
         // GetItem() followed by GetText doesn't work, so retrieve from
         // source
         wxString odesc, ocode;
@@ -590,8 +677,6 @@ public:
                 }
 
                 for (int i = ncodes - 1; i >= id; i--) {
-                    list->DeleteItem(i);
-
                     if (isgb)
                         gbCheatRemove(i);
                     else
@@ -639,8 +724,6 @@ public:
                     }
                 }
             } else {
-                list->DeleteItem(id);
-
                 if (isgb)
                     gbCheatRemove(id);
                 else
@@ -656,7 +739,7 @@ public:
                 }
             }
 
-            Reload(id);
+            Reload();
         } else if (ce_desc != odesc) {
             *dirty = true;
             char* p = isgb ? gbCheatList[id].cheatDesc : cheatsList[id].desc;
@@ -666,9 +749,7 @@ public:
             strncpy(p, ce_desc.utf8_str(), sizeof(cheatsList[0].desc));
 #endif
             p[sizeof(cheatsList[0].desc) - 1] = 0;
-            item1.SetId(id);
-            item1.SetText(wxString(p, wxConvUTF8));
-            list->SetItem(item1);
+            Reload();
         }
     }
 
@@ -762,6 +843,7 @@ public:
         clh.cheatfn = panel->game_name() + wxT(".clt");
         clh.cheatdir = panel->game_dir();
         clh.deffn = wxFileName(clh.cheatdir, clh.cheatfn).GetFullPath();
+        clh.expanded_groups.clear();
         clh.Reload();
         clh.ce_desc = wxEmptyString;
         wxChoice* ch = clh.ce_type_ch;
@@ -2146,6 +2228,7 @@ bool MainFrame::BindControls()
 
             cheat_list_handler.list = cl;
             cl->SetValidator(CheatListFill());
+            cl->SetToolTip(_("Double-click a group to show or hide individual codes."));
             cl->InsertColumn(0, _("Code"));
             // can't just set font for whole column; must set in each
             // individual item

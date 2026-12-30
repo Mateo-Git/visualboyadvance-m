@@ -1,4 +1,4 @@
-name: VBA-M 2.2.3 GS Audio V7.2 Historical Dependencies x64
+name: VBA-M 2.2.3 V7.3 (GS Audio V7.2 + UI fixes) Historical Dependencies x64
 
 on:
   workflow_dispatch:
@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   build:
@@ -38,10 +39,68 @@ jobs:
             if ($actual -ne $expected[$f]) { throw "V7 audio source mismatch: $f" }
           }
           Write-Host 'All seven V7 audio source files verified.'
+      - name: Load exact build-tool identity from successful V7.2 run
+        id: reference
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $run = '49704134128'
+          $expectedCommit = 'a74ac6fedc75a1d98ad696105c4b35e75caf3482'
+          $reference = Join-Path $env:RUNNER_TEMP 'vbam-v72-reference'
+          $report = Join-Path $env:RUNNER_TEMP 'vbam-dependency-report'
+          New-Item -ItemType Directory -Force $reference, $report | Out-Null
+          $metaJson = & gh run view $run --repo $env:GITHUB_REPOSITORY --json conclusion,headSha,attempt
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to verify the reference run. Refusing an unlocked build.' }
+          $meta = $metaJson | ConvertFrom-Json
+          if ($meta.conclusion -ne 'success' -or $meta.headSha -ne $expectedCommit) {
+            throw 'Reference run is not the approved successful V7.2 source commit.'
+          }
+          # The publicly recorded artifact digest identifies the original report.
+          $artifactJson = & gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$run/artifacts"
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to identify the original reference report.' }
+          $artifactList = $artifactJson | ConvertFrom-Json
+          $refArtifacts = @($artifactList.artifacts | Where-Object { $_.name -eq 'V7.2-Historical-Dependency-Report' })
+          $expectedDigest = 'sha256:59cf32b70a1e2ff1bee8543b5a23a8ac3358f3fbc33625dc9043fa5c797ac1a3'
+          if ($refArtifacts.Count -ne 1 -or $refArtifacts[0].expired -or $refArtifacts[0].digest -ne $expectedDigest) {
+            throw 'Reference report missing, expired or not the original artifact.'
+          }
+          & gh run download $run --repo $env:GITHUB_REPOSITORY --name 'V7.2-Historical-Dependency-Report' --dir $reference
+          if ($LASTEXITCODE -ne 0) { throw 'Reference dependency report unavailable. Refusing an unlocked build.' }
+          $files = @('compiler.txt', 'vcpkg-commit.txt', 'installed-ports.txt',
+            'historical-dependency-selection.json', 'wxwidgets-historical-port.zip',
+            'wx-version.h', 'wxrc-tool.json', 'binary-fingerprints.json')
+          foreach ($file in $files) {
+            if (-not (Test-Path -LiteralPath (Join-Path $reference $file) -PathType Leaf)) {
+              throw "Reference report missing $file"
+            }
+          }
+          $expectedVersion = (Get-Content (Join-Path $reference 'compiler.txt') -Raw).Trim()
+          $versionMatch = [regex]::Match($expectedVersion, '^VCToolsVersion=(14\.44\.[0-9]+)$')
+          if (-not $versionMatch.Success) {
+            throw "Reference compiler version is invalid or not MSVC 14.44: $expectedVersion"
+          }
+          $referenceToolset = $versionMatch.Groups[1].Value
+          "toolset=$referenceToolset" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          # The original workflow incorporated SHA256(cl.exe) into its cache
+          # key, so recover the exact compiler binary hash from that run's logs.
+          $logs = & gh run view $run --repo $env:GITHUB_REPOSITORY --attempt $meta.attempt --log
+          if ($LASTEXITCODE -ne 0) { throw 'Reference compiler logs unavailable. Refusing an unlocked build.' }
+          $pattern = 'vbam-predac-vcpkg-2025-10-17-historical-wx-([0-9a-fA-F]{64})-49704134128-' + [regex]::Escape([string]$meta.attempt) + '\b'
+          $hashes = @([regex]::Matches(($logs -join "`n"), $pattern) |
+            ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() } | Sort-Object -Unique)
+          if ($hashes.Count -ne 1) { throw 'Could not recover one unambiguous reference compiler SHA256 from the cache key.' }
+          "compiler_hash=$($hashes[0])" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "VBAM_REFERENCE_REPORT=$reference" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          @{'reference_run'=$run; 'reference_commit'=$expectedCommit;
+            'reference_attempt'=$meta.attempt; 'reference_artifact_digest'=$expectedDigest;
+            'reference_VCToolsVersion'=$referenceToolset; 'reference_cl_sha256'=$hashes[0]
+          } | ConvertTo-Json | Set-Content -Encoding utf8 "$report/reference-build-lock.json"
+          Write-Host "Reference compiler identity: $expectedVersion; cl.exe SHA256=$($hashes[0])"
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
-          toolset: "14.44"
+          toolset: ${{ steps.reference.outputs.toolset }}
       - name: Report MSVC toolchain
         id: msvc
         shell: pwsh
@@ -53,6 +112,28 @@ jobs:
           $compiler = (Get-Command cl.exe -CommandType Application).Source
           $hash = (Get-FileHash $compiler -Algorithm SHA256).Hash
           "hash=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - name: Verify exact MSVC compiler binary before building
+        shell: pwsh
+        env:
+          EXPECTED_COMPILER_HASH: ${{ steps.reference.outputs.compiler_hash }}
+          EXPECTED_TOOLSET: ${{ steps.reference.outputs.toolset }}
+          VBAM_COMPILER_HASH: ${{ steps.msvc.outputs.hash }}
+        run: |
+          if ($env:VCToolsVersion -cne $env:EXPECTED_TOOLSET) {
+            throw "MSVC toolset mismatch. Expected $env:EXPECTED_TOOLSET; found $env:VCToolsVersion"
+          }
+          $actualHash = $env:VBAM_COMPILER_HASH.ToLowerInvariant()
+          if ($actualHash -ne $env:EXPECTED_COMPILER_HASH) {
+            throw "Compiler binary mismatch. Expected $env:EXPECTED_COMPILER_HASH; found $actualHash"
+          }
+          $linker = (Get-Command link.exe -CommandType Application).Source
+          $lock = Join-Path $env:RUNNER_TEMP 'vbam-dependency-report/reference-build-lock.json'
+          $identity = Get-Content $lock -Raw | ConvertFrom-Json -AsHashtable
+          $identity['VCToolsVersion'] = $env:VCToolsVersion
+          $identity['cl_sha256'] = $actualHash
+          $identity['current_link_sha256'] = (Get-FileHash -LiteralPath $linker -Algorithm SHA256).Hash
+          $identity | ConvertTo-Json | Set-Content -Encoding utf8 $lock
+          Write-Host "Reference compiler verified: $env:VCToolsVersion; cl.exe SHA256=$actualHash"
       - name: Install and test native ZIP tool
         shell: pwsh
         run: |
@@ -195,6 +276,28 @@ jobs:
           '@ | Set-Content -Encoding utf8 $script
           python $script
           if ($LASTEXITCODE -ne 0) { throw 'Historical wxWidgets recovery failed; do not substitute a modern port.' }
+      - name: Verify historical wxWidgets port against reference
+        shell: pwsh
+        run: |
+          @'
+          import json, os, pathlib, zipfile
+          base = pathlib.Path(os.environ['VBAM_REFERENCE_REPORT'])
+          now = pathlib.Path(os.environ['RUNNER_TEMP']) / 'vbam-dependency-report'
+          def selection(root):
+              data = json.loads((root / 'historical-dependency-selection.json').read_text(encoding='utf-8-sig'))
+              # Runner-local temporary archive paths are not source identity.
+              data.pop('wx_archive_file', None)
+              return data
+          def port_files(root):
+              with zipfile.ZipFile(root / 'wxwidgets-historical-port.zip') as z:
+                  return {i.filename: z.read(i) for i in z.infolist() if not i.is_dir()}
+          if selection(base) != selection(now):
+              raise SystemExit('Historical wxWidgets selection differs from the successful V7.2 run.')
+          if port_files(base) != port_files(now):
+              raise SystemExit('Historical wxWidgets port or patch bytes differ from the reference.')
+          print('Historical wxWidgets source selection, port and patches match the reference.')
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Reference wxWidgets comparison failed.' }
       - name: Restore source-built dependency cache
         uses: actions/cache/restore@v4
         id: deps-cache
@@ -210,6 +313,12 @@ jobs:
           $root = Join-Path $env:RUNNER_TEMP 'vbam-vcpkg-2025-10-17'
           git clone --depth 1 --branch 2025.10.17 https://github.com/microsoft/vcpkg.git $root
           if ($LASTEXITCODE -ne 0) { throw 'vcpkg checkout failed' }
+          $expectedVcpkg = (Get-Content (Join-Path $env:VBAM_REFERENCE_REPORT 'vcpkg-commit.txt') -Raw).Trim()
+          $actualVcpkg = (& git -C $root rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actualVcpkg -cne $expectedVcpkg) {
+            throw "vcpkg commit mismatch. Expected $expectedVcpkg; found $actualVcpkg"
+          }
+          Write-Host "Reference vcpkg commit verified: $actualVcpkg"
           $cache = Join-Path $env:RUNNER_TEMP 'vbam-vcpkg-binaries'
           New-Item -ItemType Directory -Force $cache | Out-Null
           $env:VCPKG_BINARY_SOURCES = "clear;files,$cache,readwrite"
@@ -247,6 +356,29 @@ jobs:
           Copy-Item $wxheader.FullName "$report/wx-version.h"
           if (-not (Test-Path "$root/installed/x64-windows-static/share/sdl3")) { throw 'SDL3 installation missing' }
           if (-not (Test-Path "$root/installed/x64-windows/tools/pkgconf/pkgconf.exe")) { throw 'Host pkgconf installation missing' }
+      - name: Verify installed dependency versions against reference
+        shell: pwsh
+        run: |
+          @'
+          import os, pathlib, re
+          base = pathlib.Path(os.environ['VBAM_REFERENCE_REPORT'])
+          now = pathlib.Path(os.environ['RUNNER_TEMP']) / 'vbam-dependency-report'
+          def read(root, name):
+              return (root / name).read_text(encoding='utf-8-sig').strip()
+          def ports(root):
+              return sorted(re.sub(r'\s+', ' ', line.strip())
+                            for line in read(root, 'installed-ports.txt').splitlines() if line.strip())
+          expected, actual = ports(base), ports(now)
+          if expected != actual:
+              print('Missing or changed reference port lines:', sorted(set(expected)-set(actual)))
+              print('New or changed port lines:', sorted(set(actual)-set(expected)))
+              raise SystemExit('Installed packages do not match the V7.2 reference.')
+          for name in ['compiler.txt', 'vcpkg-commit.txt', 'wx-version.h']:
+              if read(base, name) != read(now, name):
+                  raise SystemExit(name + ' differs from the V7.2 reference.')
+          print('All reported installed port versions, vcpkg commit, compiler version and wx header match.')
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Installed dependency comparison failed.' }
       - name: Save source-built dependency cache before application build
         uses: actions/cache/save@v4
         with:
@@ -339,6 +471,15 @@ jobs:
           "WXRC=$wxrc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           @{'path'=$wxrc; 'origin'=$toolOrigin; 'sha256'=(Get-FileHash -LiteralPath $wxrc -Algorithm SHA256).Hash} | ConvertTo-Json | Set-Content -Encoding utf8 "$report/wxrc-tool.json"
           Write-Host "Using $toolOrigin : $wxrc"
+      - name: Verify wxrc resource compiler against reference
+        shell: pwsh
+        run: |
+          $base = Get-Content (Join-Path $env:VBAM_REFERENCE_REPORT 'wxrc-tool.json') -Raw | ConvertFrom-Json
+          $now = Get-Content (Join-Path $env:RUNNER_TEMP 'vbam-dependency-report/wxrc-tool.json') -Raw | ConvertFrom-Json
+          if ($base.origin -cne $now.origin -or $base.sha256 -ne $now.sha256) {
+            throw "wxrc differs from V7.2. Reference: $($base.origin), $($base.sha256); actual: $($now.origin), $($now.sha256)"
+          }
+          Write-Host "Reference wxrc verified: $($now.origin); SHA256=$($now.sha256)"
       - name: Configure VBA-M
         shell: pwsh
         run: |
@@ -395,14 +536,39 @@ jobs:
           if not report['wxwidgets']['match']:print('Historical wx source fingerprint not proven exact; this is a compatibility candidate.')
           '@ | python -
           if ($LASTEXITCODE -ne 0) { throw 'Fingerprint comparison failed' }
+      - name: Require reference binary dependency fingerprints
+        shell: pwsh
+        run: |
+          @'
+          import json, os, pathlib
+          base = pathlib.Path(os.environ['VBAM_REFERENCE_REPORT'])
+          now = pathlib.Path(os.environ['RUNNER_TEMP']) / 'vbam-dependency-report'
+          def read(root):
+              result = json.loads((root / 'binary-fingerprints.json').read_text(encoding='utf-8-sig'))
+              return {k: {**v, 'observed': sorted(v['observed'])} for k,v in result.items()}
+          reference, actual = read(base), read(now)
+          if not reference.get('sdl3', {}).get('observed'):
+              raise SystemExit('The original report has no observable SDL3 source fingerprint; exact SDL provenance cannot be verified.')
+          if reference != actual:
+              print('Reference fingerprints:', json.dumps(reference, indent=2))
+              print('Actual fingerprints:', json.dumps(actual, indent=2))
+              raise SystemExit('Embedded dependency fingerprints differ from the successful V7.2 build.')
+          lock = now / 'reference-build-lock.json'
+          status = json.loads(lock.read_text(encoding='utf-8-sig'))
+          status.update({'installed_ports_match': True, 'historical_wx_port_match': True,
+                         'wxrc_hash_match': True, 'runtime_dependency_fingerprints_match': True})
+          lock.write_text(json.dumps(status, indent=2), encoding='utf-8')
+          print('V7.2 reference dependency fingerprints match; artifact may be published.')
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Reference binary dependency comparison failed.' }
       - uses: actions/upload-artifact@v4
         with:
-          name: VBA-M-2.2.3-GS-Audio-V7.2-Historical-Windows-x64
+          name: VBA-M-2.2.3-GS-Audio-V7.3-Historical-Windows-x64
           path: dist/
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: V7.2-Historical-Dependency-Report
+          name: V7.3-Historical-Dependency-Report
           path: ${{ runner.temp }}/vbam-dependency-report/
           if-no-files-found: warn
